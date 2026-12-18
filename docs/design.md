@@ -232,8 +232,19 @@ Rules:
   malformed JSON 400; body over `max_body_bytes` 413; unknown path 404 with a message
   naming the path. Every error body uses the provider's error shape so SDKs raise their
   usual exception types. Error messages never include the token.
-- **Streaming.** The reply is sent as a single content chunk. While the responder works,
-  SSE responses may send `: keep-alive` comment lines.
+- **Streaming.** The reply is sent as a single content chunk. Each format declares whether
+  it may start a stream before the reply is ready (`early_stream`):
+  - OpenAI Chat Completions and Anthropic Messages: if the responder takes longer than the
+    keep-alive threshold (10 s), headers are sent early, `: keep-alive` comment lines follow,
+    and a failure becomes an in-stream error frame. Their SDKs skip comments and raise on
+    error frames.
+  - OpenAI Responses and Gemini: the server waits for the reply, then sends the whole stream
+    or a normal provider-shaped HTTP error. Their SDKs fail on comment lines or ignore
+    in-stream errors, so the stream never starts early.
+- **Stdlib errors.** Errors raised by the HTTP layer itself (408 for a stalled body, 414,
+  431) also use the provider's error shape when the path names a provider.
+- **`n` > 1.** OpenAI requests with `n` > 1 get `n` identical choices (capped at 16); the
+  responder is called once.
 
 ### 5.3 `notebook` and `kernel` (F2, F6, F7, F10)
 
