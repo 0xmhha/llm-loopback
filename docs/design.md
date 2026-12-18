@@ -408,6 +408,11 @@ saying session mode needs the MCP server. Every relay, successful or not, emits 
 `RelayEvent`. `on_event` should not raise; if it does, the router logs the exception type
 and still returns the reply.
 
+`Router.close()` closes every headless backend it built. A closed headless backend kills
+the process group of any CLI call in flight, removes its temporary files, and fails later
+calls with `RelayError` without starting a process. The runner waits on the process in
+short slices so it can notice the cancellation.
+
 ### 5.5 `run` and `cli` (F2, F6, F9, F10)
 
 Module `llm_loopback.run`:
@@ -452,8 +457,9 @@ class RunManager:  # implements contracts.RunController
 - Input policy: password prompts get the endpoint token without asking anyone. Other
   prompts go to the session queue in session mode, or to `terminal_input` otherwise.
 - The state is `WAITING` while the session queue has pending requests.
-- On finish, error or stop: cancel the session queue, interrupt and shut down the kernel,
-  then close the endpoint.
+- On finish, error or stop: cancel the session queue, close the router (which stops any
+  headless CLI still answering), interrupt and shut down the kernel, then close the
+  endpoint.
 - `RunManager.start` raises `LoopbackError` when `max_active` runs are active. Finished
   runs beyond `keep_finished` are forgotten, oldest first.
 
@@ -465,16 +471,19 @@ llm-loopback run NOTEBOOK [--backend NAME] [--route PROVIDER=BACKEND]...
                  [--allow-installs] [--no-colab-shim] [--cell-timeout SECONDS]
                  [--continue-on-error]
 llm-loopback inspect NOTEBOOK [--json]
-llm-loopback mcp [--root DIR] [--routes SPEC]
+llm-loopback mcp [--root DIR] [--routes SPEC] [--python PATH]
 llm-loopback config {claude-code,codex,antigravity}
 ```
 
 - `run` needs every provider routed to a headless backend: `--backend` sets all,
   `--route` overrides one, and `LLM_LOOPBACK_ROUTES` provides defaults. A provider left
   on `session` is an error, because a terminal run has no conversation to answer it.
-- `run` prints each cell's index and outputs as it finishes and exits 0 only if every
-  selected cell succeeded.
-- `mcp` calls `llm_loopback.mcp_server.serve(root=..., default_routes=...)`.
+- `run` streams each cell's output as it arrives, prints the cell's status when it
+  finishes, and exits 0 only if every selected cell succeeded (1 for a failed cell, 2 for
+  a usage error, 128 plus the signal number when interrupted or terminated).
+- `mcp` calls `llm_loopback.mcp_server.serve(root=..., default_routes=...,
+  default_python=...)`. `--python` sets the kernel's Python for every MCP run; the MCP
+  tools never choose an executable.
 - `config` prints the commands or snippets that register the MCP server with each client.
 
 ### 5.6 `mcp_server` (F8)
@@ -483,9 +492,15 @@ Module `llm_loopback.mcp_server`, built on `mcp.server.mcpserver.MCPServer`.
 
 ```python
 def build_server(
-    controller: RunController, *, root: Path, default_routes: Mapping[Provider, Backend]
+    controller: RunController,
+    *,
+    root: Path,
+    default_routes: Mapping[Provider, Backend],
+    default_python: str | None = None,
 ) -> MCPServer: ...
-def serve(*, root: Path, default_routes: Mapping[Provider, Backend]) -> None:
+def serve(
+    *, root: Path, default_routes: Mapping[Provider, Backend], default_python: str | None = None
+) -> None:
     ...
     # stdio transport; closes the RunManager on exit
 ```
