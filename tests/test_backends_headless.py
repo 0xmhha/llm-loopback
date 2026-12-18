@@ -1,0 +1,815 @@
+"""Tests for the headless CLI backends: prompt rendering, argv, parsing and failure paths."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import sys
+import time
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+
+import pytest
+
+from llm_loopback.backends import headless
+from llm_loopback.backends.headless import (
+    MAX_AGY_PROMPT_BYTES,
+    MAX_STDERR_CHARS,
+    CommandResult,
+    make_headless,
+    render_prompt,
+)
+from llm_loopback.contracts import (
+    HEADLESS_BACKENDS,
+    PROVIDER_ENV_VARS,
+    Backend,
+    JSONValue,
+    LLMRequest,
+    Message,
+    Provider,
+    RelayError,
+    Role,
+)
+
+CLAUDE_OK = json.dumps({"type": "result", "is_error": False, "result": "  hello \n"})
+
+
+def make_request(
+    *messages: Message,
+    model: str = "gpt-4o",
+    tools: JSONValue = None,
+    response_format: JSONValue = None,
+) -> LLMRequest:
+    return LLMRequest(
+        request_id="req-1",
+        provider=Provider.OPENAI,
+        model=model,
+        messages=messages or (Message(Role.USER, "Say hi"),),
+        tools=tools,
+        response_format=response_format,
+    )
+
+
+def user(text: str) -> Message:
+    return Message(Role.USER, text)
+
+
+class RecordingRunner:
+    """A fake CommandRunner that records calls and replays a prepared outcome."""
+
+    def __init__(
+        self,
+        *,
+        result: CommandResult | None = None,
+        reply_file_text: str | None = None,
+        raises: BaseException | None = None,
+    ) -> None:
+        self.result = result if result is not None else CommandResult(0, "", "")
+        self.reply_file_text = reply_file_text
+        self.raises = raises
+        self.calls: list[dict[str, object]] = []
+        self.system_prompt_text: str | None = None
+        self.system_prompt_mode: int | None = None
+
+    def __call__(
+        self,
+        argv: Sequence[str],
+        *,
+        stdin_text: str | None,
+        cwd: Path,
+        env: Mapping[str, str],
+        timeout: float,
+    ) -> CommandResult:
+        self.calls.append(
+            {
+                "argv": list(argv),
+                "stdin_text": stdin_text,
+                "cwd": cwd,
+                "env": dict(env),
+                "timeout": timeout,
+                "cwd_entries": sorted(p.name for p in cwd.iterdir()),
+            }
+        )
+        if "--system-prompt-file" in argv:
+            system_file = Path(argv[list(argv).index("--system-prompt-file") + 1])
+            self.system_prompt_text = system_file.read_text(encoding="utf-8")
+            self.system_prompt_mode = stat.S_IMODE(system_file.stat().st_mode)
+        if self.reply_file_text is not None and "--output-last-message" in argv:
+            reply_file = Path(argv[list(argv).index("--output-last-message") + 1])
+            reply_file.write_text(self.reply_file_text, encoding="utf-8")
+        if self.raises is not None:
+            raise self.raises
+        return self.result
+
+    @property
+    def call(self) -> dict[str, object]:
+        assert len(self.calls) == 1
+        return self.calls[0]
+
+
+def found(name: str) -> str | None:
+    return f"/fake/bin/{name}"
+
+
+def not_found(name: str) -> str | None:
+    del name
+    return None
+
+
+# --- render_prompt -------------------------------------------------------------------------
+
+
+def test_render_single_user_message_is_unchanged() -> None:
+    system, prompt = render_prompt(make_request(user("Say hi")))
+    assert system is None
+    assert prompt == "Say hi"
+
+
+def test_render_system_prompt_is_returned_separately() -> None:
+    system, prompt = render_prompt(
+        make_request(
+            Message(Role.SYSTEM, "Be brief."), Message(Role.SYSTEM, "Be kind."), user("Hi")
+        )
+    )
+    assert system == "Be brief.\n\nBe kind."
+    assert prompt == "Hi"
+
+
+def test_render_multi_turn_transcript() -> None:
+    system, prompt = render_prompt(
+        make_request(
+            Message(Role.SYSTEM, "Be brief."),
+            user("What is 2+2?"),
+            Message(Role.ASSISTANT, "4"),
+            user("And 3+3?"),
+        )
+    )
+    assert system == "Be brief."
+    assert prompt == (
+        "[User]\nWhat is 2+2?\n\n[Assistant]\n4\n\n[User]\nAnd 3+3?\n\n"
+        "Write only the next assistant reply to this conversation, without any header."
+    )
+
+
+def test_render_tool_messages_get_a_tool_header() -> None:
+    _, prompt = render_prompt(
+        make_request(
+            user("Weather?"),
+            Message(Role.ASSISTANT, "calling get_weather"),
+            Message(Role.TOOL, "sunny"),
+        )
+    )
+    assert "[Tool]\nsunny" in prompt
+    assert prompt.endswith("without any header.")
+
+
+def test_render_single_assistant_message_still_uses_a_transcript() -> None:
+    _, prompt = render_prompt(make_request(Message(Role.ASSISTANT, "Hello")))
+    assert prompt.startswith("[Assistant]\nHello")
+
+
+def test_render_system_only_request_has_an_empty_prompt() -> None:
+    system, prompt = render_prompt(make_request(Message(Role.SYSTEM, "Only system")))
+    assert system == "Only system"
+    assert prompt == ""
+
+
+def test_render_tools_are_described_in_text() -> None:
+    tools: JSONValue = [{"type": "function", "function": {"name": "get_weather"}}]
+    _, prompt = render_prompt(make_request(user("Weather?"), tools=tools))
+    assert prompt.startswith("Weather?\n\n")
+    assert "You cannot call them" in prompt
+    assert "get_weather" in prompt
+
+
+def test_render_tools_text_is_bounded() -> None:
+    tools: JSONValue = [{"name": "x" * 50_000}]
+    _, prompt = render_prompt(make_request(user("Hi"), tools=tools))
+    assert len(prompt) < 10_000
+    assert "(truncated)" in prompt
+
+
+def test_render_tools_in_a_transcript_come_before_the_instruction() -> None:
+    _, prompt = render_prompt(
+        make_request(user("a"), Message(Role.ASSISTANT, "b"), user("c"), tools=[{"name": "t"}])
+    )
+    assert prompt.index("You cannot call them") < prompt.index("Write only the next")
+
+
+@pytest.mark.parametrize(
+    ("response_format", "expected", "unexpected"),
+    [
+        (
+            {
+                "type": "json_schema",
+                "json_schema": {"name": "x", "schema": {"type": "object", "required": ["a"]}},
+            },
+            ['"required": ["a"]', "JSON only"],
+            [],
+        ),
+        ({"type": "json_object"}, ["single JSON object"], ["schema"]),
+        (
+            {"type": "OBJECT", "properties": {"a": {"type": "STRING"}}},
+            ['"properties"', "JSON only"],
+            [],
+        ),
+        ({"type": "text"}, [], ["JSON"]),
+        ("not-a-mapping", [], ["JSON"]),
+    ],
+)
+def test_render_response_format(
+    response_format: JSONValue, expected: list[str], unexpected: list[str]
+) -> None:
+    _, prompt = render_prompt(make_request(user("Hi"), response_format=response_format))
+    assert prompt.startswith("Hi")
+    for text in expected:
+        assert text in prompt
+    for text in unexpected:
+        assert text not in prompt
+    if not expected:
+        assert prompt == "Hi"
+
+
+# --- make_headless argument checks ---------------------------------------------------------
+
+
+def test_make_headless_rejects_session_backend() -> None:
+    with pytest.raises(ValueError, match="session"):
+        make_headless(Backend.SESSION)
+
+
+# --- argv, stdin and environment per CLI ---------------------------------------------------
+
+
+def test_claude_invocation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setenv("KEEP_ME", "yes")
+    runner = RecordingRunner(result=CommandResult(0, CLAUDE_OK, ""))
+    responder = make_headless(Backend.CLAUDE, timeout=12.5, runner=runner, which=found)
+
+    reply = responder(make_request(Message(Role.SYSTEM, "Be brief."), user("Say hi")))
+
+    assert reply == "hello"
+    call = runner.call
+    argv = call["argv"]
+    assert isinstance(argv, list)
+    assert argv[:8] == [
+        "/fake/bin/claude",
+        "-p",
+        "--output-format",
+        "json",
+        "--no-session-persistence",
+        "--tools",
+        "",
+        "--strict-mcp-config",
+    ]
+    assert "--model" not in argv
+    assert "gpt-4o" not in argv
+    assert call["stdin_text"] == "Say hi"
+    assert call["timeout"] == 12.5
+    assert runner.system_prompt_text == "Be brief."
+    if sys.platform != "win32":
+        assert runner.system_prompt_mode == 0o600
+    env = call["env"]
+    assert isinstance(env, dict)
+    assert env["KEEP_ME"] == "yes"
+    assert "CLAUDECODE" not in env
+    assert "ANTHROPIC_API_KEY" not in env
+
+
+def test_claude_without_system_prompt_has_no_system_flag() -> None:
+    runner = RecordingRunner(result=CommandResult(0, CLAUDE_OK, ""))
+    make_headless(Backend.CLAUDE, runner=runner, which=found)(make_request())
+    assert "--system-prompt-file" not in runner.call["argv"]  # type: ignore[operator]
+
+
+def test_claude_model_override_is_forwarded() -> None:
+    runner = RecordingRunner(result=CommandResult(0, CLAUDE_OK, ""))
+    make_headless(Backend.CLAUDE, runner=runner, which=found, model="sonnet")(make_request())
+    argv = runner.call["argv"]
+    assert isinstance(argv, list)
+    assert argv[-2:] == ["--model", "sonnet"]
+
+
+def test_codex_invocation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "x")
+    runner = RecordingRunner(reply_file_text=" codex says hi\n")
+    responder = make_headless(Backend.CODEX, runner=runner, which=found)
+
+    reply = responder(make_request(Message(Role.SYSTEM, "Be brief."), user("Say hi")))
+
+    assert reply == "codex says hi"
+    call = runner.call
+    argv = call["argv"]
+    assert isinstance(argv, list)
+    assert argv[:2] == ["/fake/bin/codex", "exec"]
+    assert argv[2:8] == [
+        "--skip-git-repo-check",
+        "--sandbox",
+        "read-only",
+        "--color",
+        "never",
+        "--output-last-message",
+    ]
+    assert argv[-1] == "-"
+    assert "--model" not in argv
+    stdin_text = call["stdin_text"]
+    assert isinstance(stdin_text, str)
+    assert "Be brief." in stdin_text
+    assert stdin_text.endswith("Say hi")
+    env = call["env"]
+    assert isinstance(env, dict)
+    assert "OPENAI_API_KEY" not in env
+
+
+def test_codex_model_override_goes_before_the_stdin_marker() -> None:
+    runner = RecordingRunner(reply_file_text="ok")
+    make_headless(Backend.CODEX, runner=runner, which=found, model="gpt-5")(make_request())
+    argv = runner.call["argv"]
+    assert isinstance(argv, list)
+    assert argv[-3:] == ["--model", "gpt-5", "-"]
+
+
+def test_agy_invocation() -> None:
+    runner = RecordingRunner(result=CommandResult(0, json.dumps({"response": " agy hi "}), ""))
+    responder = make_headless(Backend.AGY, runner=runner, which=found)
+
+    reply = responder(make_request(Message(Role.SYSTEM, "Be brief."), user("Say hi")))
+
+    assert reply == "agy hi"
+    call = runner.call
+    argv = call["argv"]
+    assert isinstance(argv, list)
+    assert argv[:2] == ["/fake/bin/agy", "-p"]
+    assert "Be brief." in argv[2]
+    assert argv[2].endswith("Say hi")
+    assert argv[3:] == ["--output-format", "json", "--sandbox"]
+    assert call["stdin_text"] is None
+
+
+def test_every_call_gets_a_fresh_empty_working_directory_that_is_removed() -> None:
+    runner = RecordingRunner(result=CommandResult(0, CLAUDE_OK, ""))
+    responder = make_headless(Backend.CLAUDE, runner=runner, which=found)
+    responder(make_request(Message(Role.SYSTEM, "s"), user("one")))
+    responder(make_request(user("two")))
+
+    first, second = runner.calls
+    first_cwd, second_cwd = first["cwd"], second["cwd"]
+    assert isinstance(first_cwd, Path)
+    assert isinstance(second_cwd, Path)
+    assert first_cwd != second_cwd
+    assert first["cwd_entries"] == []
+    assert second["cwd_entries"] == []
+    assert not first_cwd.exists()
+    assert not second_cwd.exists()
+
+
+def test_scratch_files_are_removed_after_a_call() -> None:
+    runner = RecordingRunner(reply_file_text="ok")
+    make_headless(Backend.CODEX, runner=runner, which=found)(make_request())
+    argv = runner.call["argv"]
+    assert isinstance(argv, list)
+    reply_file = Path(argv[argv.index("--output-last-message") + 1])
+    assert not reply_file.exists()
+    assert not reply_file.parent.exists()
+
+
+def test_environment_is_read_at_call_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = RecordingRunner(result=CommandResult(0, CLAUDE_OK, ""))
+    responder = make_headless(Backend.CLAUDE, runner=runner, which=found)
+    for name in PROVIDER_ENV_VARS:
+        monkeypatch.setenv(name, "secret-value")
+    responder(make_request())
+    env = runner.call["env"]
+    assert isinstance(env, dict)
+    assert PROVIDER_ENV_VARS.isdisjoint(env)
+
+
+# --- reply parsing -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("stdout", "expected"),
+    [
+        (json.dumps({"result": "pong"}), "pong"),
+        (json.dumps({"result": "\n  pong\n", "is_error": False, "usage": {}}), "pong"),
+    ],
+)
+def test_claude_reply_parsing(stdout: str, expected: str) -> None:
+    runner = RecordingRunner(result=CommandResult(0, stdout, ""))
+    assert make_headless(Backend.CLAUDE, runner=runner, which=found)(make_request()) == expected
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        "",
+        "not json",
+        "[1, 2]",
+        '"just a string"',
+        "{}",
+        json.dumps({"result": None}),
+        json.dumps({"result": 5}),
+        json.dumps({"result": "   "}),
+        json.dumps({"result": ""}),
+        json.dumps({"is_error": True, "result": "Not logged in"}),
+    ],
+)
+def test_claude_unusable_replies_raise_relay_error(stdout: str) -> None:
+    runner = RecordingRunner(result=CommandResult(0, stdout, ""))
+    with pytest.raises(RelayError, match="claude"):
+        make_headless(Backend.CLAUDE, runner=runner, which=found)(make_request())
+
+
+def test_claude_error_flag_includes_the_cli_message() -> None:
+    runner = RecordingRunner(
+        result=CommandResult(0, json.dumps({"is_error": True, "result": "Not logged in"}), "")
+    )
+    with pytest.raises(RelayError, match="Not logged in"):
+        make_headless(Backend.CLAUDE, runner=runner, which=found)(make_request())
+
+
+@pytest.mark.parametrize(
+    ("stdout", "expected"),
+    [
+        (json.dumps({"response": "from response"}), "from response"),
+        (json.dumps({"result": "from result"}), "from result"),
+        (json.dumps({"content": "from content"}), "from content"),
+        (json.dumps({"response": "first", "result": "second"}), "first"),
+        (json.dumps({"response": 5, "result": "second"}), "second"),
+        ("plain text answer\n", "plain text answer"),
+        ("42\n", "42"),
+        ('["a"]', '["a"]'),
+    ],
+)
+def test_agy_reply_parsing(stdout: str, expected: str) -> None:
+    runner = RecordingRunner(result=CommandResult(0, stdout, ""))
+    assert make_headless(Backend.AGY, runner=runner, which=found)(make_request()) == expected
+
+
+@pytest.mark.parametrize(
+    "stdout", ["", "  \n", "{}", json.dumps({"other": "x"}), '{"response": ""}']
+)
+def test_agy_unusable_replies_raise_relay_error(stdout: str) -> None:
+    runner = RecordingRunner(result=CommandResult(0, stdout, ""))
+    with pytest.raises(RelayError, match="agy"):
+        make_headless(Backend.AGY, runner=runner, which=found)(make_request())
+
+
+@pytest.mark.parametrize("reply_file_text", [None, "", "  \n"])
+def test_codex_unusable_replies_raise_relay_error(reply_file_text: str | None) -> None:
+    runner = RecordingRunner(reply_file_text=reply_file_text)
+    with pytest.raises(RelayError, match="codex"):
+        make_headless(Backend.CODEX, runner=runner, which=found)(make_request())
+
+
+# --- failure paths -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("backend", sorted(HEADLESS_BACKENDS))
+def test_missing_executable_raises_relay_error(backend: Backend) -> None:
+    runner = RecordingRunner()
+    with pytest.raises(RelayError, match=f"{backend.value} CLI not found"):
+        make_headless(backend, runner=runner, which=not_found)(make_request())
+    assert runner.calls == []
+
+
+@pytest.mark.parametrize("backend", sorted(HEADLESS_BACKENDS))
+def test_nonzero_exit_reports_a_bounded_stderr_tail(backend: Backend) -> None:
+    stderr = "HEAD-MARKER " + "x" * 5000 + " TAIL-MARKER\n"
+    runner = RecordingRunner(result=CommandResult(3, "", stderr))
+    with pytest.raises(RelayError) as info:
+        make_headless(backend, runner=runner, which=found)(make_request())
+    message = str(info.value)
+    assert backend.value in message
+    assert "status 3" in message
+    assert "TAIL-MARKER" in message
+    assert "HEAD-MARKER" not in message
+    assert len(message) < MAX_STDERR_CHARS + 100
+
+
+def test_nonzero_exit_without_stderr_still_explains() -> None:
+    runner = RecordingRunner(result=CommandResult(1, "out", ""))
+    with pytest.raises(RelayError, match="no stderr output"):
+        make_headless(Backend.AGY, runner=runner, which=found)(make_request())
+
+
+@pytest.mark.parametrize("backend", sorted(HEADLESS_BACKENDS))
+def test_timeout_from_the_runner_becomes_relay_error(backend: Backend) -> None:
+    runner = RecordingRunner(raises=TimeoutError("slow"))
+    with pytest.raises(RelayError, match=f"{backend.value} CLI timed out after 7 seconds"):
+        make_headless(backend, timeout=7, runner=runner, which=found)(make_request())
+
+
+def test_os_error_from_the_runner_becomes_relay_error() -> None:
+    runner = RecordingRunner(raises=PermissionError(13, "Permission denied"))
+    with pytest.raises(RelayError, match="could not run the claude CLI: Permission denied"):
+        make_headless(Backend.CLAUDE, runner=runner, which=found)(make_request())
+
+
+def test_failures_still_remove_scratch_directories() -> None:
+    runner = RecordingRunner(raises=TimeoutError())
+    with pytest.raises(RelayError):
+        make_headless(Backend.CLAUDE, runner=runner, which=found)(
+            make_request(Message(Role.SYSTEM, "s"), user("Hi"))
+        )
+    cwd = runner.call["cwd"]
+    assert isinstance(cwd, Path)
+    assert not cwd.exists()
+
+
+def test_request_without_user_message_is_rejected_before_running() -> None:
+    runner = RecordingRunner()
+    with pytest.raises(RelayError, match="no user message"):
+        make_headless(Backend.CLAUDE, runner=runner, which=found)(
+            make_request(Message(Role.SYSTEM, "only system"))
+        )
+    assert runner.calls == []
+
+
+# --- real subprocess runner with fake executables ------------------------------------------
+
+FAKE_CLI = """\
+#!{python}
+import json, os, sys
+from pathlib import Path
+
+name = Path(sys.argv[0]).name
+record_path = os.environ["FAKE_CLI_RECORD"]
+argv = sys.argv[1:]
+stdin = "" if name == "agy" else sys.stdin.read()
+record = {{
+    "name": name,
+    "argv": argv,
+    "cwd": os.getcwd(),
+    "cwd_entries": sorted(os.listdir(".")),
+    "stdin": stdin,
+    "env": {{
+        key: os.environ.get(key)
+        for key in (
+            "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CLAUDECODE", "GOOGLE_API_KEY", "KEEP_ME"
+        )
+    }},
+}}
+if "--system-prompt-file" in argv:
+    system_file = Path(argv[argv.index("--system-prompt-file") + 1])
+    record["system_text"] = system_file.read_text()
+    record["system_mode"] = system_file.stat().st_mode & 0o777
+Path(record_path).write_text(json.dumps(record))
+
+mode = os.environ.get("FAKE_CLI_MODE", "ok")
+if mode == "fail":
+    sys.stderr.write("boom: not signed in\\n")
+    sys.exit(2)
+if name == "claude":
+    print(json.dumps({{"type": "result", "is_error": False, "result": "claude says hi"}}))
+elif name == "codex":
+    Path(argv[argv.index("--output-last-message") + 1]).write_text("codex says hi\\n")
+else:
+    print(json.dumps({{"response": "agy says hi"}}))
+"""
+
+SLEEPY_CLI = """\
+#!{python}
+import os, time
+from pathlib import Path
+
+Path(os.environ["FAKE_CLI_PID_FILE"]).write_text(str(os.getpid()))
+time.sleep(60)
+"""
+
+EXPECTED_REPLIES = {
+    Backend.CLAUDE: "claude says hi",
+    Backend.CODEX: "codex says hi",
+    Backend.AGY: "agy says hi",
+}
+
+
+def install_fake_cli(directory: Path, name: str, template: str) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    script = directory / name
+    script.write_text(template.format(python=sys.executable), encoding="utf-8")
+    script.chmod(0o755)
+    return script
+
+
+@pytest.fixture
+def fake_clis(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    bin_dir = tmp_path / "bin"
+    for backend in HEADLESS_BACKENDS:
+        install_fake_cli(bin_dir, backend.value, FAKE_CLI)
+    monkeypatch.setenv("FAKE_CLI_RECORD", str(tmp_path / "record.json"))
+    monkeypatch.setenv("OPENAI_API_KEY", "parent-openai-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "parent-anthropic-key")
+    monkeypatch.setenv("GOOGLE_API_KEY", "parent-google-key")
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setenv("KEEP_ME", "kept")
+    return bin_dir
+
+
+def bin_which(bin_dir: Path) -> Callable[[str], str | None]:
+    def which(name: str) -> str | None:
+        candidate = bin_dir / name
+        return str(candidate) if candidate.exists() else None
+
+    return which
+
+
+@pytest.mark.parametrize("backend", sorted(HEADLESS_BACKENDS))
+def test_real_runner_with_fake_cli(backend: Backend, fake_clis: Path, tmp_path: Path) -> None:
+    responder = make_headless(backend, timeout=30, which=bin_which(fake_clis))
+
+    reply = responder(make_request(Message(Role.SYSTEM, "Be brief."), user("Say hi")))
+
+    assert reply == EXPECTED_REPLIES[backend]
+    record = json.loads((tmp_path / "record.json").read_text(encoding="utf-8"))
+    assert record["name"] == backend.value
+    assert record["env"]["OPENAI_API_KEY"] is None
+    assert record["env"]["ANTHROPIC_API_KEY"] is None
+    assert record["env"]["GOOGLE_API_KEY"] is None
+    assert record["env"]["CLAUDECODE"] is None
+    assert record["env"]["KEEP_ME"] == "kept"
+    cwd = Path(record["cwd"])
+    assert record["cwd_entries"] == []
+    assert not cwd.exists()
+    assert cwd.resolve() != Path.cwd().resolve()
+    argv = record["argv"]
+    if backend is Backend.CLAUDE:
+        assert argv[:7] == [
+            "-p",
+            "--output-format",
+            "json",
+            "--no-session-persistence",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+        ]
+        assert record["stdin"] == "Say hi"
+        assert record["system_text"] == "Be brief."
+        if sys.platform != "win32":
+            assert record["system_mode"] == 0o600
+    elif backend is Backend.CODEX:
+        assert argv[0] == "exec"
+        assert argv[-1] == "-"
+        assert "Be brief." in record["stdin"]
+        assert record["stdin"].endswith("Say hi")
+    else:
+        assert argv[0] == "-p"
+        assert argv[1].endswith("Say hi")
+        assert argv[2:] == ["--output-format", "json", "--sandbox"]
+        assert record["stdin"] == ""
+
+
+@pytest.mark.parametrize("backend", sorted(HEADLESS_BACKENDS))
+def test_real_runner_nonzero_exit(
+    backend: Backend, fake_clis: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_CLI_MODE", "fail")
+    responder = make_headless(backend, timeout=30, which=bin_which(fake_clis))
+    with pytest.raises(RelayError, match=r"status 2: boom: not signed in"):
+        responder(make_request())
+
+
+def test_real_runner_prompt_is_never_interpreted_by_a_shell(
+    fake_clis: Path, tmp_path: Path
+) -> None:
+    marker = tmp_path / "pwned"
+    prompt = f"$(touch {marker}); `touch {marker}`; echo 'quote\" \u00e9\u4e2d'"
+    responder = make_headless(Backend.AGY, timeout=30, which=bin_which(fake_clis))
+    responder(make_request(user(prompt)))
+    record = json.loads((tmp_path / "record.json").read_text(encoding="utf-8"))
+    assert record["argv"][1] == prompt
+    assert not marker.exists()
+
+
+def test_real_runner_passes_unicode_stdin(fake_clis: Path, tmp_path: Path) -> None:
+    responder = make_headless(Backend.CLAUDE, timeout=30, which=bin_which(fake_clis))
+    responder(make_request(user("안녕하세요 \u00e9\u4e2d")))
+    record = json.loads((tmp_path / "record.json").read_text(encoding="utf-8"))
+    assert record["stdin"] == "안녕하세요 \u00e9\u4e2d"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX process signals")
+def test_real_runner_kills_the_child_on_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bin_dir = tmp_path / "sleepy"
+    install_fake_cli(bin_dir, "claude", SLEEPY_CLI)
+    pid_file = tmp_path / "pid"
+    monkeypatch.setenv("FAKE_CLI_PID_FILE", str(pid_file))
+    responder = make_headless(Backend.CLAUDE, timeout=1.0, which=bin_which(bin_dir))
+
+    started = time.monotonic()
+    with pytest.raises(RelayError, match="claude CLI timed out after 1 seconds"):
+        responder(make_request())
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 20
+    pid = int(pid_file.read_text(encoding="utf-8"))
+    deadline = time.monotonic() + 5
+    alive = True
+    while alive and time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            alive = False
+        else:
+            time.sleep(0.05)
+    assert not alive
+
+
+def test_real_runner_reports_a_missing_binary_as_relay_error(tmp_path: Path) -> None:
+    ghost = tmp_path / "ghost"
+    responder = make_headless(Backend.CLAUDE, timeout=5, which=lambda _name: str(ghost))
+    with pytest.raises(RelayError, match="could not run the claude CLI"):
+        responder(make_request())
+
+
+# --- launch failures and unencodable prompts -----------------------------------------------
+
+
+def test_agy_prompt_with_nul_is_rejected_before_running() -> None:
+    runner = RecordingRunner()
+    with pytest.raises(RelayError, match=r"NUL.*route this provider to claude, codex or session"):
+        make_headless(Backend.AGY, runner=runner, which=found)(make_request(user("a\x00b")))
+    assert runner.calls == []
+
+
+def test_agy_oversized_prompt_is_rejected_before_running() -> None:
+    runner = RecordingRunner()
+    big = "x" * (MAX_AGY_PROMPT_BYTES + 1)
+    with pytest.raises(RelayError, match=r"larger than 100 KiB.*route this provider"):
+        make_headless(Backend.AGY, runner=runner, which=found)(make_request(user(big)))
+    assert runner.calls == []
+
+
+def test_agy_size_limit_counts_encoded_bytes_and_system_prompt() -> None:
+    runner = RecordingRunner()
+    wide = "\u4e2d" * (MAX_AGY_PROMPT_BYTES // 3 + 1)  # 3 bytes each
+    with pytest.raises(RelayError, match="larger than"):
+        make_headless(Backend.AGY, runner=runner, which=found)(make_request(user(wide)))
+    just_under = "y" * (MAX_AGY_PROMPT_BYTES - 200)
+    with pytest.raises(RelayError, match="larger than"):
+        make_headless(Backend.AGY, runner=runner, which=found)(
+            make_request(Message(Role.SYSTEM, "s" * 500), user(just_under))
+        )
+    assert runner.calls == []
+
+
+def test_agy_prompt_at_the_limit_runs() -> None:
+    runner = RecordingRunner(result=CommandResult(0, '{"response": "ok"}', ""))
+    prompt = "z" * (MAX_AGY_PROMPT_BYTES - 100)
+    assert (
+        make_headless(Backend.AGY, runner=runner, which=found)(make_request(user(prompt))) == "ok"
+    )
+
+
+@pytest.mark.parametrize("backend", sorted(HEADLESS_BACKENDS))
+def test_lone_surrogates_are_replaced_not_fatal(backend: Backend) -> None:
+    runner = RecordingRunner(
+        result=CommandResult(0, '{"result": "ok", "response": "ok"}', ""), reply_file_text="ok"
+    )
+    request = make_request(Message(Role.SYSTEM, "sys\ud800"), user("a\ud800b"))
+    assert make_headless(backend, runner=runner, which=found)(request) == "ok"
+    call = runner.call
+    argv = call["argv"]
+    assert isinstance(argv, list)
+    texts = [str(call["stdin_text"]), *argv, runner.system_prompt_text or ""]
+    for text in texts:
+        text.encode("utf-8")  # must not raise
+    assert any("a?b" in text for text in texts)
+
+
+@pytest.mark.parametrize("backend", sorted(HEADLESS_BACKENDS))
+def test_e2big_from_the_runner_becomes_relay_error(backend: Backend) -> None:
+    runner = RecordingRunner(raises=OSError(7, "Argument list too long"))
+    with pytest.raises(RelayError, match=f"{backend.value} CLI: Argument list too long") as info:
+        make_headless(backend, runner=runner, which=found)(make_request())
+    assert isinstance(info.value.__cause__, OSError)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ValueError("embedded null byte"), UnicodeEncodeError("utf-8", "x", 0, 1, "surrogates")],
+)
+def test_value_errors_from_the_runner_become_relay_error(error: ValueError) -> None:
+    runner = RecordingRunner(raises=error)
+    with pytest.raises(RelayError, match="could not run the agy CLI") as info:
+        make_headless(Backend.AGY, runner=runner, which=found)(make_request())
+    assert info.value.__cause__ is error
+
+
+def test_real_runner_agy_with_surrogate_prompt_gives_a_reply(
+    fake_clis: Path, tmp_path: Path
+) -> None:
+    responder = make_headless(Backend.AGY, timeout=30, which=bin_which(fake_clis))
+    assert responder(make_request(user("bad \ud800 text"))) == "agy says hi"
+    record = json.loads((tmp_path / "record.json").read_text(encoding="utf-8"))
+    assert record["argv"][1] == "bad ? text"
+
+
+def test_real_runner_rejects_nul_in_argv_as_value_error() -> None:
+    with pytest.raises(ValueError, match="null"):
+        headless.subprocess_runner(["x\x00y"], stdin_text=None, cwd=Path.cwd(), env={}, timeout=5)

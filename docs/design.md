@@ -348,6 +348,11 @@ CLI invocation rules:
   `result` or `content` from the JSON, or the raw text.
 - A missing executable, non-zero exit, timeout or empty reply raises `RelayError`. Its
   message names the backend and includes at most the last 500 characters of stderr.
+- A `CommandRunner` raises `TimeoutError` when the timeout expires (after killing the
+  process group) and `OSError` when the process cannot start. The backend converts both,
+  and any other launch failure such as a NUL byte in an argument, to `RelayError`.
+- Because agy takes the prompt as an argument, a prompt with a NUL byte or over 100 KiB is
+  rejected with a `RelayError` that suggests routing the provider elsewhere.
 
 Module `llm_loopback.backends.session`:
 
@@ -364,8 +369,10 @@ class SessionQueue:
 ```
 
 `ask_*` block until `answer` is called, then return the text. They raise `RelayError` on
-timeout and after `cancel_all`; after `cancel_all` new asks fail at once. `on_change` is
-called without holding the queue lock whenever the pending set changes.
+timeout and after `cancel_all`; after `cancel_all` new asks fail at once. Asking with a
+request id that is already waiting raises `ValueError`, since that is a caller bug.
+`on_change` is called without holding the queue lock whenever the pending set changes. It
+should not raise; if it does, the queue logs the exception type and stays consistent.
 
 Module `llm_loopback.backends.router`:
 
@@ -383,9 +390,12 @@ class Router:
     def __call__(self, request: LLMRequest) -> str: ...
 ```
 
-The router builds each headless backend once, on first use. A request routed to `session`
-when `session` is None raises `RelayError` saying session mode needs the MCP server.
-Every relay, successful or not, emits one `RelayEvent`.
+`routes` must name a backend for every provider (build it with `resolve_routes`); the
+constructor raises `ValueError` otherwise. The router builds each headless backend once,
+on first use. A request routed to `session` when `session` is None raises `RelayError`
+saying session mode needs the MCP server. Every relay, successful or not, emits one
+`RelayEvent`. `on_event` should not raise; if it does, the router logs the exception type
+and still returns the reply.
 
 ### 5.5 `run` and `cli` (F2, F6, F9, F10)
 
@@ -473,6 +483,7 @@ Tools (all return JSON objects):
 
 | Tool               | Arguments                                                         |
 | ------------------ | ----------------------------------------------------------------- |
+| `list_notebooks`   | `directory` = `"."`                                               |
 | `inspect_notebook` | `path`                                                            |
 | `run_notebook`     | `path`, `cells` (optional), `routes` (optional), `wait_seconds` = 30 |
 | `respond`          | `run_id`, `request_id`, `text`, `wait_seconds` = 30               |
