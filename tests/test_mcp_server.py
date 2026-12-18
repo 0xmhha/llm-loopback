@@ -254,10 +254,14 @@ def test_paths_are_confined_to_root(root: Path, tmp_path: Path, tool: str) -> No
     assert "not found" in call_error(server, tool, path="missing.ipynb")
     assert "not found" in call_error(server, tool, path="dir.ipynb")
     assert "NUL" in call_error(server, tool, path="a\x00.ipynb")
-    assert call_error(server, tool, path="x" * 5000 + ".ipynb").endswith("invalid path")
-    assert call_error(server, tool, path="/".join(["d"] * 3000) + "/n.ipynb").endswith(
-        "invalid path"
-    )
+    # Python 3.14's Path.is_file() returns False for a name that is too long instead of
+    # raising, so the same path is reported as not found there. Either way the error is one
+    # line and names no path.
+    for long_path in ("x" * 5000 + ".ipynb", "/".join(["d"] * 3000) + "/n.ipynb"):
+        message = call_error(server, tool, path=long_path)
+        assert message.endswith(("invalid path", "notebook file not found")), message
+        assert "\n" not in message
+        assert long_path[:50] not in message
     assert controller.started == []
 
 
