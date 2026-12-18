@@ -23,7 +23,11 @@ uv sync
 ```
 
 `uv sync` creates `.venv/`, installs the package in editable mode, and installs the `dev`
-dependency group.
+and `compat` dependency groups. The `compat` group holds the provider SDKs and LangChain
+packages that the compatibility tests drive against the local endpoint.
+
+Read [docs/design.md](docs/design.md) before changing a module: it lists the use cases,
+each module's contract and how each module is verified.
 
 ## Checks
 
@@ -36,14 +40,18 @@ uv run mypy
 uv run pytest
 ```
 
+Some tests start real Jupyter kernels and bind local ports on `127.0.0.1`. They are marked
+`kernel`, `compat` or `e2e`; to run only the fast unit tests, use
+`uv run pytest -m "not kernel and not compat and not e2e"`.
+
 ## Coding guidelines
 
 - Add type hints to every public function; mypy runs in strict mode.
 - Prefer the standard library. Explain any new dependency in the pull request.
 - Give every subprocess and network call a timeout.
 - Never print or log an API key, not even a prefix.
-- Use fakes for agent CLIs, hooks and HTTP in tests, and cover failure paths as well as the
-  happy path.
+- Use fakes for agent CLIs in tests, and cover failure paths as well as the happy path.
+  Provider SDKs may only talk to the local endpoint.
 
 ## Commit messages
 

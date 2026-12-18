@@ -10,3 +10,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - Project setup: packaging, CI, and contribution and security guides.
+- Design document with use cases, module contracts and verification steps.
+- Local endpoint that emulates the OpenAI Chat Completions and Responses, Anthropic
+  Messages and Gemini generateContent APIs, including streaming.
+- Notebook runner on a Jupyter kernel, with relayed `input()`, automatic `getpass()`
+  answers, a `google.colab` stand-in and skipped install lines.
+- Per-provider routing to the agent session or to headless `claude`, `codex` and `agy`
+  CLIs.
+- MCP server for session mode, and the `llm-loopback` command with `run`, `inspect`, `mcp`
+  and `config`.
