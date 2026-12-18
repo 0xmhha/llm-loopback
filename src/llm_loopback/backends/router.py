@@ -59,6 +59,7 @@ class Router:
         self._clock = clock
         self._lock = threading.Lock()
         self._responders: dict[Backend, LLMResponder] = {}
+        self._closed = False
 
     def __call__(self, request: LLMRequest, /) -> str:
         """Answer `request` with its provider's backend and record the outcome.
@@ -76,6 +77,24 @@ class Router:
         self._emit(request, backend, started, error=None)
         return reply
 
+    def close(self) -> None:
+        """Stop in-flight headless relays and refuse new ones. Safe to call repeatedly.
+
+        Closes every headless responder that has a `close()` method. A failing `close()`
+        is logged by type and does not stop the others.
+        """
+        with self._lock:
+            self._closed = True
+            responders = list(self._responders.values())
+        for responder in responders:
+            close = getattr(responder, "close", None)
+            if close is None:
+                continue
+            try:
+                close()
+            except Exception as exc:  # noqa: BLE001 - closing must reach every responder
+                logger.warning("closing a responder raised %s", type(exc).__name__)
+
     def _answer(self, backend: Backend, request: LLMRequest) -> str:
         if backend is Backend.SESSION:
             if self._session is None:
@@ -88,6 +107,8 @@ class Router:
 
     def _headless_responder(self, backend: Backend) -> LLMResponder:
         with self._lock:
+            if self._closed:
+                raise RelayError("run stopped")
             responder = self._responders.get(backend)
             if responder is None:
                 responder = self._headless_factory(backend)

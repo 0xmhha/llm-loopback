@@ -377,3 +377,80 @@ def test_routes_are_copied_at_construction() -> None:
     router = make_router(routes)
     routes[Provider.OPENAI] = Backend.CODEX
     assert router(make_request()) == "claude-reply"
+
+
+# --- close ----------------------------------------------------------------------------------
+
+
+class ClosableResponder:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.closes = 0
+        self.error = error
+
+    def __call__(self, request: LLMRequest, /) -> str:
+        return "ok"
+
+    def close(self) -> None:
+        self.closes += 1
+        if self.error is not None:
+            raise self.error
+
+
+def test_close_closes_every_built_responder_that_has_close() -> None:
+    built: dict[Backend, ClosableResponder] = {}
+
+    def factory(backend: Backend) -> LLMResponder:
+        built[backend] = ClosableResponder()
+        return built[backend]
+
+    router = make_router(
+        {Provider.OPENAI: Backend.CODEX, Provider.ANTHROPIC: Backend.CLAUDE},
+        factory=factory,
+    )
+    router(make_request(Provider.OPENAI))
+    router(make_request(Provider.ANTHROPIC, "req-2"))
+
+    router.close()
+    router.close()
+
+    assert {b: r.closes for b, r in built.items()} == {Backend.CODEX: 2, Backend.CLAUDE: 2}
+
+
+def test_close_survives_a_failing_close_and_responders_without_close() -> None:
+    failing = ClosableResponder(RuntimeError("boom"))
+    healthy = ClosableResponder()
+
+    def factory(backend: Backend) -> LLMResponder:
+        if backend is Backend.CODEX:
+            return failing
+        if backend is Backend.CLAUDE:
+            return healthy
+        return Factory()(backend)
+
+    router = make_router(
+        {
+            Provider.OPENAI: Backend.CODEX,
+            Provider.ANTHROPIC: Backend.CLAUDE,
+            Provider.GEMINI: Backend.AGY,
+        },
+        factory=factory,
+    )
+    for number, provider in enumerate(Provider):
+        router(make_request(provider, f"req-{number}"))
+
+    router.close()
+
+    assert (failing.closes, healthy.closes) == (1, 1)
+
+
+def test_requests_after_close_fail_without_building_a_responder() -> None:
+    factory = Factory()
+    events: list[RelayEvent] = []
+    router = make_router({}, factory=factory, events=events)
+    router.close()
+
+    with pytest.raises(RelayError, match="run stopped"):
+        router(make_request())
+
+    assert factory.builds == []
+    assert [e.ok for e in events] == [False]

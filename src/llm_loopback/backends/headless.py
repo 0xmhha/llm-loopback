@@ -16,10 +16,12 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import IO, Protocol
 
 from llm_loopback.contracts import (
     HEADLESS_BACKENDS,
@@ -47,6 +49,9 @@ MAX_STDERR_CHARS = 500
 
 _MAX_TOOLS_CHARS = 8000
 _KILL_GRACE_SECONDS = 5.0
+CANCEL_POLL_SECONDS = 0.2
+"""How often a running command checks for cancellation and its deadline."""
+RUN_STOPPED_MESSAGE = "run stopped"
 _TEMP_PREFIX = "llm-loopback-"
 _PARENT_SESSION_ENV = "CLAUDECODE"
 """Set by Claude Code in child processes; `claude -p` refuses to start while it is set."""
@@ -95,7 +100,8 @@ class CommandRunner(Protocol):
     """Run a command to completion without a shell.
 
     Implementations raise `TimeoutError` after killing the process when `timeout` passes,
-    and `OSError` when the process cannot be started.
+    `OSError` when the process cannot be started, and `RelayError` after killing the process
+    when `cancel` is set.
     """
 
     def __call__(
@@ -106,6 +112,7 @@ class CommandRunner(Protocol):
         cwd: Path,
         env: Mapping[str, str],
         timeout: float,
+        cancel: threading.Event | None = None,
     ) -> CommandResult: ...
 
 
@@ -127,12 +134,18 @@ def subprocess_runner(
     cwd: Path,
     env: Mapping[str, str],
     timeout: float,
+    cancel: threading.Event | None = None,
 ) -> CommandResult:
-    """Run `argv` with UTF-8 text pipes and kill its process group on timeout.
+    """Run `argv` with UTF-8 text pipes and kill its process group on timeout or cancel.
+
+    Input and output move on helper threads, so the caller's thread can check `cancel` and
+    the deadline every `CANCEL_POLL_SECONDS`. (`Popen.communicate` cannot be resumed after a
+    timeout once its input is larger than the pipe buffer, so it is not used here.)
 
     Raises:
         TimeoutError: The command did not finish within `timeout` seconds.
         OSError: The command could not be started.
+        RelayError: `cancel` was set; the process was killed and reaped first.
     """
     process = subprocess.Popen(  # noqa: S603 - argv list, never a shell
         list(argv),
@@ -146,25 +159,115 @@ def subprocess_runner(
         errors="replace",
         start_new_session=sys.platform != "win32",
     )
+    deadline = time.monotonic() + timeout
+    collected: dict[str, str] = {}
+    helpers = [
+        threading.Thread(target=_drain, args=(process.stdout, "stdout", collected), daemon=True),
+        threading.Thread(target=_drain, args=(process.stderr, "stderr", collected), daemon=True),
+    ]
+    if stdin_text is not None:
+        helpers.append(threading.Thread(target=_feed, args=(process, stdin_text), daemon=True))
+    for helper in helpers:
+        helper.start()
     try:
-        stdout, stderr = process.communicate(input=stdin_text, timeout=timeout)
-    except subprocess.TimeoutExpired:
+        _supervise(process, helpers, cancel, deadline)
+    except BaseException as exc:
         _kill_process_tree(process)
-        _reap(process)
-        raise TimeoutError(f"command did not finish within {timeout:g} seconds") from None
-    except BaseException:
-        _kill_process_tree(process)
-        _reap(process)
+        _reap(process, helpers)
+        if isinstance(exc, _Expired):
+            if exc.cancelled:
+                raise RelayError(RUN_STOPPED_MESSAGE) from None
+            raise TimeoutError(f"command did not finish within {timeout:g} seconds") from None
         raise
-    return CommandResult(returncode=process.returncode, stdout=stdout, stderr=stderr)
+    finally:
+        _close_pipes(process)
+    return CommandResult(
+        returncode=process.returncode,
+        stdout=collected.get("stdout", ""),
+        stderr=collected.get("stderr", ""),
+    )
 
 
-def _reap(process: subprocess.Popen[str]) -> None:
-    """Collect a killed process so it leaves no zombie and its pipes close."""
+class _Expired(Exception):
+    """The command was cancelled or ran out of time."""
+
+    def __init__(self, *, cancelled: bool) -> None:
+        super().__init__()
+        self.cancelled = cancelled
+
+
+def _drain(stream: IO[str] | None, name: str, collected: dict[str, str]) -> None:
+    """Read a pipe to its end on a helper thread."""
+    if stream is None:
+        return
     try:
-        process.communicate(timeout=_KILL_GRACE_SECONDS)
+        collected[name] = stream.read()
+    except (OSError, ValueError):
+        # The pipe was closed under us after a kill; whatever was read is lost with it.
+        collected.setdefault(name, "")
+
+
+def _feed(process: subprocess.Popen[str], text: str) -> None:
+    """Write the input, then close the pipe so the command sees end of input."""
+    stdin = process.stdin
+    if stdin is None:
+        return
+    try:
+        stdin.write(text)
+        stdin.close()
+    except (BrokenPipeError, OSError, ValueError):
+        # The command exited or was killed before reading everything.
+        return
+
+
+def _supervise(
+    process: subprocess.Popen[str],
+    helpers: Sequence[threading.Thread],
+    cancel: threading.Event | None,
+    deadline: float,
+) -> None:
+    """Wait for the command and its pipes, checking `cancel` and `deadline` each slice."""
+
+    def check() -> None:
+        if cancel is not None and cancel.is_set():
+            raise _Expired(cancelled=True)
+        if time.monotonic() >= deadline:
+            raise _Expired(cancelled=False)
+
+    while True:
+        check()
+        alive = [helper for helper in helpers if helper.is_alive()]
+        if not alive:
+            break
+        alive[0].join(CANCEL_POLL_SECONDS)
+    while process.poll() is None:
+        check()
+        try:
+            process.wait(timeout=CANCEL_POLL_SECONDS)
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def _close_pipes(process: subprocess.Popen[str]) -> None:
+    for pipe in (process.stdin, process.stdout, process.stderr):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except (OSError, ValueError):
+                # A pipe that cannot be flushed after a kill has nothing left to deliver.
+                continue
+
+
+def _reap(process: subprocess.Popen[str], helpers: Sequence[threading.Thread]) -> None:
+    """Collect a killed process and its helper threads so nothing is left behind."""
+    try:
+        process.wait(timeout=_KILL_GRACE_SECONDS)
     except subprocess.TimeoutExpired:
-        logger.warning("killed process did not close its pipes in time")
+        logger.warning("killed process did not exit in time")
+    for helper in helpers:
+        helper.join(_KILL_GRACE_SECONDS)
+        if helper.is_alive():
+            logger.warning("a pipe helper thread did not end in time")
 
 
 # --- Prompt rendering ----------------------------------------------------------------------
@@ -405,8 +508,15 @@ class _HeadlessResponder:
         self._runner = runner
         self._which = which
         self._model = model
+        self._cancel = threading.Event()
+
+    def close(self) -> None:
+        """Stop in-flight CLI processes and refuse new calls. Safe to call repeatedly."""
+        self._cancel.set()
 
     def __call__(self, request: LLMRequest, /) -> str:
+        if self._cancel.is_set():
+            raise RelayError(RUN_STOPPED_MESSAGE)
         system, prompt = render_prompt(request)
         # Lone surrogates cannot be encoded to UTF-8; replace them instead of failing.
         prompt = _encodable(prompt)
@@ -456,6 +566,7 @@ class _HeadlessResponder:
                 cwd=work_dir,
                 env=_child_environment(),
                 timeout=self._timeout,
+                cancel=self._cancel,
             )
         except TimeoutError:
             raise RelayError(

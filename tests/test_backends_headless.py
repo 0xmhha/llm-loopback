@@ -6,6 +6,8 @@ import json
 import os
 import stat
 import sys
+import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -80,7 +82,9 @@ class RecordingRunner:
         cwd: Path,
         env: Mapping[str, str],
         timeout: float,
+        cancel: threading.Event | None = None,
     ) -> CommandResult:
+        self.cancel = cancel
         self.calls.append(
             {
                 "argv": list(argv),
@@ -813,3 +817,175 @@ def test_real_runner_agy_with_surrogate_prompt_gives_a_reply(
 def test_real_runner_rejects_nul_in_argv_as_value_error() -> None:
     with pytest.raises(ValueError, match="null"):
         headless.subprocess_runner(["x\x00y"], stdin_text=None, cwd=Path.cwd(), env={}, timeout=5)
+
+
+# --- cancellation ---------------------------------------------------------------------------
+
+SLEEPER = (
+    "import os, sys, time\n"
+    "sys.stdin.read()\n"
+    "open(os.environ['PID_FILE'], 'w').write(str(os.getpid()))\n"
+    "time.sleep(60)\n"
+)
+
+
+def process_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def wait_for_file(path: Path, timeout: float = 10.0) -> str:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists() and path.read_text(encoding="utf-8"):
+            return path.read_text(encoding="utf-8")
+        time.sleep(0.02)
+    raise AssertionError(f"{path} did not appear")
+
+
+def wait_until_gone(pid: int, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while process_exists(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return not process_exists(pid)
+
+
+def test_real_runner_cancel_kills_the_process_and_raises_relay_error(tmp_path: Path) -> None:
+    pid_file = tmp_path / "pid"
+    cancel = threading.Event()
+    started = time.monotonic()
+
+    def cancel_when_running() -> None:
+        wait_for_file(pid_file)
+        cancel.set()
+
+    canceller = threading.Thread(target=cancel_when_running)
+    canceller.start()
+    with pytest.raises(RelayError, match="run stopped"):
+        headless.subprocess_runner(
+            [sys.executable, "-c", SLEEPER],
+            stdin_text="hello",
+            cwd=tmp_path,
+            env={**os.environ, "PID_FILE": str(pid_file)},
+            timeout=60,
+            cancel=cancel,
+        )
+    canceller.join(10)
+
+    assert time.monotonic() - started < 15
+    assert wait_until_gone(int(pid_file.read_text(encoding="utf-8")))
+
+
+def test_real_runner_with_an_already_set_cancel_raises_at_once(tmp_path: Path) -> None:
+    cancel = threading.Event()
+    cancel.set()
+
+    with pytest.raises(RelayError, match="run stopped"):
+        headless.subprocess_runner(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdin_text=None,
+            cwd=tmp_path,
+            env=os.environ,
+            timeout=60,
+            cancel=cancel,
+        )
+
+
+def test_real_runner_polling_keeps_large_stdin_and_output_intact(tmp_path: Path) -> None:
+    # The child waits longer than several poll slices before it reads, so the runner must
+    # resume communicate() without sending the input a second time.
+    program = (
+        "import sys, time\n"
+        "time.sleep(0.8)\n"
+        "data = sys.stdin.read()\n"
+        "sys.stdout.write(str(len(data)) + ':' + data[-5:])\n"
+        "sys.stderr.write('e' * 100000)\n"
+    )
+    payload = "x" * (2 * 1024 * 1024 - 5) + "TAIL!"
+
+    result = headless.subprocess_runner(
+        [sys.executable, "-c", program],
+        stdin_text=payload,
+        cwd=tmp_path,
+        env=os.environ,
+        timeout=60,
+        cancel=threading.Event(),
+    )
+
+    assert result.returncode == 0
+    assert result.stdout == f"{len(payload)}:TAIL!"
+    assert len(result.stderr) == 100000
+
+
+def test_real_runner_still_times_out_with_a_cancel_event(tmp_path: Path) -> None:
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        headless.subprocess_runner(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdin_text=None,
+            cwd=tmp_path,
+            env=os.environ,
+            timeout=0.5,
+            cancel=threading.Event(),
+        )
+    assert time.monotonic() - started < 10
+
+
+def test_responder_passes_its_cancel_event_to_the_runner() -> None:
+    runner = RecordingRunner(result=CommandResult(0, json.dumps({"result": "ok"}), ""))
+    responder = make_headless(Backend.CLAUDE, runner=runner, which=found)
+
+    assert responder(make_request()) == "ok"
+
+    assert isinstance(runner.cancel, threading.Event)
+    assert not runner.cancel.is_set()
+
+
+def test_closed_responder_refuses_calls_without_starting_a_process() -> None:
+    runner = RecordingRunner()
+    responder = make_headless(Backend.CLAUDE, runner=runner, which=found)
+    responder.close()  # type: ignore[attr-defined]
+    responder.close()  # type: ignore[attr-defined]  # idempotent
+
+    with pytest.raises(RelayError, match="run stopped"):
+        responder(make_request())
+
+    assert runner.calls == []
+
+
+def test_close_ends_an_in_flight_call_and_removes_its_temp_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    bin_dir = tmp_path / "bin"
+    install_fake_cli(bin_dir, "claude", "#!{python}\n" + SLEEPER)
+    pid_file = tmp_path / "pid"
+    monkeypatch.setenv("PID_FILE", str(pid_file))
+    responder = make_headless(Backend.CLAUDE, timeout=120, which=bin_which(bin_dir))
+    outcome: list[BaseException] = []
+
+    def call() -> None:
+        try:
+            responder(make_request(Message(Role.SYSTEM, "sys"), user("hi")))
+        except BaseException as error:  # noqa: BLE001 - captured for the assertion below
+            outcome.append(error)
+
+    thread = threading.Thread(target=call)
+    thread.start()
+    pid = int(wait_for_file(pid_file))
+    assert any(scratch.iterdir())
+
+    responder.close()  # type: ignore[attr-defined]
+    thread.join(10)
+
+    assert not thread.is_alive()
+    assert len(outcome) == 1
+    assert isinstance(outcome[0], RelayError)
+    assert "run stopped" in str(outcome[0])
+    assert wait_until_gone(pid)
+    assert list(scratch.iterdir()) == []
