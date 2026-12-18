@@ -1,0 +1,97 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "llm-loopback"
+dynamic = ["version"]
+description = "Run LLM-calling notebooks without API keys by relaying SDK calls to your agent CLI."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "0xmhha" }]
+keywords = [
+  "llm",
+  "jupyter",
+  "notebook",
+  "agent",
+  "mcp",
+  "claude-code",
+  "codex",
+  "openai",
+  "anthropic",
+  "gemini",
+]
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Environment :: Console",
+  "Framework :: Jupyter",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Education",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Software Development :: Testing",
+  "Typing :: Typed",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/0xmhha/llm-loopback"
+Issues = "https://github.com/0xmhha/llm-loopback/issues"
+Changelog = "https://github.com/0xmhha/llm-loopback/blob/main/CHANGELOG.md"
+
+[dependency-groups]
+dev = ["mypy>=1.11", "pytest>=8.3", "ruff>=0.8"]
+
+[tool.hatch.version]
+path = "src/llm_loopback/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/llm_loopback"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+  "E",
+  "W",
+  "F",
+  "I",
+  "UP",
+  "B",
+  "S",
+  "BLE",
+  "DTZ",
+  "ASYNC",
+  "T20",
+  "LOG",
+  "G",
+  "RUF",
+  "PTH",
+  "SIM",
+  "C4",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# pytest uses plain assert statements.
+"tests/**" = ["S101"]
+
+[tool.mypy]
+strict = true
+python_version = "3.11"
+files = ["src", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+xfail_strict = true
