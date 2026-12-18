@@ -40,7 +40,13 @@ classifiers = [
   "Topic :: Software Development :: Testing",
   "Typing :: Typed",
 ]
-dependencies = ["ipykernel>=7.0", "jupyter-client>=8.6", "mcp>=2.3"]
+dependencies = [
+  "ipykernel>=7.0",
+  "jupyter-client>=8.6",
+  "mcp>=2.3",
+  "pyzmq>=26",
+  "typing-extensions>=4.12",
+]
 
 [project.scripts]
 llm-loopback = "llm_loopback.cli:main"
@@ -75,6 +81,8 @@ packages = ["src/llm_loopback"]
 line-length = 100
 target-version = "py311"
 src = ["src", "tests"]
+# Fixture notebooks imitate real course material (install lines, unused imports) on purpose.
+extend-exclude = ["tests/fixtures/**/*.ipynb"]
 
 [tool.ruff.lint]
 select = [

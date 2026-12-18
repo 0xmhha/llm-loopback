@@ -1181,6 +1181,8 @@ dependencies = [
     { name = "ipykernel" },
     { name = "jupyter-client" },
     { name = "mcp" },
+    { name = "pyzmq" },
+    { name = "typing-extensions" },
 ]
 
 [package.dev-dependencies]
@@ -1203,6 +1205,8 @@ requires-dist = [
     { name = "ipykernel", specifier = ">=7.0" },
     { name = "jupyter-client", specifier = ">=8.6" },
     { name = "mcp", specifier = ">=2.3" },
+    { name = "pyzmq", specifier = ">=26" },
+    { name = "typing-extensions", specifier = ">=4.12" },
 ]
 
 [package.metadata.requires-dev]
