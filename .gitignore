@@ -35,3 +35,6 @@ htmlcov/
 .idea/
 .vscode/
 *.swp
+
+# Local working notes and agent reports
+.work/

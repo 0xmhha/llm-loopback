@@ -40,7 +40,16 @@ classifiers = [
   "Topic :: Software Development :: Testing",
   "Typing :: Typed",
 ]
-dependencies = []
+dependencies = [
+  "ipykernel>=7.0",
+  "jupyter-client>=8.6",
+  "mcp>=2.3",
+  "pyzmq>=26",
+  "typing-extensions>=4.12",
+]
+
+[project.scripts]
+llm-loopback = "llm_loopback.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/0xmhha/llm-loopback"
@@ -49,6 +58,18 @@ Changelog = "https://github.com/0xmhha/llm-loopback/blob/main/CHANGELOG.md"
 
 [dependency-groups]
 dev = ["mypy>=1.11", "pytest>=8.3", "ruff>=0.8"]
+# Provider SDKs used only by compatibility tests; llm-loopback itself never imports them.
+compat = [
+  "anthropic>=0.40",
+  "google-genai>=1.0",
+  "langchain-anthropic>=0.3",
+  "langchain-google-genai>=2.0",
+  "langchain-openai>=0.3",
+  "openai>=1.50",
+]
+
+[tool.uv]
+default-groups = ["dev", "compat"]
 
 [tool.hatch.version]
 path = "src/llm_loopback/__init__.py"
@@ -60,6 +81,8 @@ packages = ["src/llm_loopback"]
 line-length = 100
 target-version = "py311"
 src = ["src", "tests"]
+# Fixture notebooks imitate real course material (install lines, unused imports) on purpose.
+extend-exclude = ["tests/fixtures/**/*.ipynb"]
 
 [tool.ruff.lint]
 select = [
@@ -95,3 +118,8 @@ files = ["src", "tests"]
 testpaths = ["tests"]
 addopts = ["-ra", "--strict-markers", "--strict-config"]
 xfail_strict = true
+markers = [
+  "kernel: starts a real Jupyter kernel",
+  "compat: drives the local endpoint with a real provider SDK",
+  "e2e: runs a whole notebook through llm-loopback",
+]

@@ -1,16 +1,19 @@
 # llm-loopback
 
+[![CI](https://github.com/0xmhha/llm-loopback/actions/workflows/ci.yml/badge.svg)](https://github.com/0xmhha/llm-loopback/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
+
 Run notebooks that call LLM APIs without API keys.
 
-llm-loopback runs a notebook in a Jupyter kernel and catches each OpenAI, Anthropic or
-Gemini SDK call on a local endpoint. It then hands the request to an agent CLI you already
-use, such as Claude Code, Codex CLI or Antigravity, and returns the answer to the notebook
-in the SDK's own format. The notebook itself is not edited.
+llm-loopback runs a Jupyter or Colab notebook in a local Jupyter kernel and catches each
+OpenAI, Anthropic or Gemini SDK call on a local endpoint. An agent CLI you already use, such
+as Claude Code, Codex CLI or Antigravity, answers the request, and the notebook gets the
+answer in the SDK's own format. The notebook itself is not edited.
 
 > [!NOTE]
-> **Status: early development.** This repository holds the project setup and design. The
-> relay core is being extracted from a working prototype, and nothing is published to PyPI
-> yet. See the [roadmap](#roadmap).
+> **Status: alpha.** llm-loopback is not on PyPI yet; install it from GitHub. Commands and
+> MCP tools may change before 1.0.
 
 ## The problem
 
@@ -35,96 +38,210 @@ local endpoint, and the agent CLI answers them.
 ```mermaid
 flowchart LR
     NB["Notebook cell<br/>(unmodified)"] --> K["Jupyter kernel"]
-    K -- "SDK call, base URL set to 127.0.0.1" --> EP["llm-loopback<br/>local endpoint"]
+    K -- "SDK call to 127.0.0.1" --> EP["llm-loopback<br/>local endpoint"]
     EP --> R{"Route by provider"}
-    R -- "session mode" --> S["Agent CLI chat session<br/>(MCP tools and hooks)"]
-    R -- "headless mode" --> H["One-shot CLI<br/>claude -p / codex exec / agy -p"]
+    R -- "session" --> S["Your agent CLI conversation<br/>(MCP tools)"]
+    R -- "headless" --> H["One-shot CLI<br/>claude -p / codex exec / agy -p"]
     S -- "answer" --> EP
     H -- "answer" --> EP
     EP -- "SDK-shaped response" --> K
 ```
 
-1. **Run the notebook as is.** Cells run in a real Jupyter kernel, so top-level `await`,
+1. **The notebook runs as is.** Cells run in a real Jupyter kernel, so top-level `await`,
    `display()`, magics and `input()` behave as they do in Jupyter.
-2. **Catch SDK calls locally.** The kernel starts with base URL variables
-   (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`) that point at a local
-   endpoint speaking each provider's HTTP API. Placeholder keys let the SDK clients start
-   without real keys.
-3. **Relay each request.** Every request goes to one of two backends, chosen per provider:
-   - **Session mode.** The request appears in your agent CLI conversation, and the model you
-     are already talking to writes the answer. MCP tools carry the request and the
-     response; client hooks keep the reply clean.
-   - **Headless mode.** The request runs a one-shot CLI process. For example, OpenAI calls
-     can go to `codex exec` and Gemini calls to `agy -p`.
-4. **Answer in the SDK's format.** The endpoint wraps the reply as the provider's response,
-   and the notebook continues.
+2. **SDK calls stay local.** The kernel starts with base URL variables such as
+   `OPENAI_BASE_URL` that point at a local endpoint speaking each provider's HTTP API, and
+   with a random placeholder key so SDK clients start without real keys.
+3. **Each provider has a route.**
+   - **Session.** You ask your agent to run the notebook through MCP tools. Each request
+     shows up in the conversation, and the model you are talking to writes the answer.
+   - **Headless.** Each request runs a one-shot CLI process, for example `claude -p`. This
+     is how `llm-loopback run` works in a plain terminal.
+4. **The answer comes back in the SDK's format,** and the notebook continues.
 
 ## Supported agent CLIs
 
-| Agent CLI   | Session mode                              | Headless mode |
-| ----------- | ----------------------------------------- | ------------- |
-| Claude Code | MCP tools and hooks                       | `claude -p`   |
-| Codex CLI   | MCP tools and hooks                       | `codex exec`  |
-| Antigravity | MCP tools only (no prompt-submit hook)    | `agy -p`      |
+| Agent CLI   | Session (MCP)            | Headless     |
+| ----------- | ------------------------ | ------------ |
+| Claude Code | `claude mcp add`         | `claude -p`  |
+| Codex CLI   | `~/.codex/config.toml`   | `codex exec` |
+| Antigravity | `agy mcp add`            | `agy -p`     |
 
-## Scope
+Codex CLI headless mode follows Codex's documented flags but has not been tested against a
+real install yet.
 
-The first release targets plain text generation:
+## Requirements
 
-- chat and message calls through the official OpenAI, Anthropic and Google GenAI SDKs, and
-  through LangChain wrappers that read the same base URL variables;
-- streaming requests, answered with the full reply as a single chunk;
-- `input()` prompts in cells, relayed to the session like model requests.
+- Python 3.11 or later on macOS or Linux. Windows is not tested.
+- At least one agent CLI from the table above, installed and signed in.
+- The packages the notebook imports, such as `openai` or `langchain-openai`, installed in
+  the Python environment the kernel uses (see [Installation](#installation)).
 
-Not in scope yet:
+## Installation
 
-- **Tool calling and agents.** `bind_tools`, `with_structured_output` and `create_agent`
-  cells are not supported. A later milestone may let the session model write tool calls,
-  but the result would differ from a real model's behavior.
-- **Sampling fidelity.** `temperature`, `logprobs` and token usage are accepted but only
-  approximated.
-- **Colab-only modules.** Setup cells that import `google.colab` to mount Drive or read
-  Colab secrets do not run outside Colab.
-- **Gemini through LangChain.** It is not yet confirmed that `langchain_google_genai`
-  honors a base URL variable.
+The kernel runs with the same Python as llm-loopback, so the simplest setup is to install
+it into the virtual environment that already has the notebook's packages:
+
+```bash
+pip install "git+https://github.com/0xmhha/llm-loopback.git"
+```
+
+If you prefer a single global install, install it as a tool and pass the notebook's
+environment with `--python`. That environment needs `ipykernel`.
+
+```bash
+uv tool install "git+https://github.com/0xmhha/llm-loopback.git"
+llm-loopback run lesson.ipynb --backend claude --python .venv/bin/python
+```
+
+The MCP server takes the same option: `llm-loopback mcp --python /abs/path/.venv/bin/python`.
+
+## Quick start
+
+### Run a notebook from the terminal
+
+```bash
+llm-loopback run lesson.ipynb --backend claude --output lesson.out.ipynb
+```
+
+Every SDK call in the notebook is answered by `claude -p`. Cell outputs print as each cell
+finishes, `input()` prompts are asked in the terminal, and `--output` saves the executed
+notebook.
+
+### Let your agent run the notebook
+
+Register the MCP server once. For Claude Code:
+
+```bash
+claude mcp add llm-loopback -- llm-loopback mcp
+```
+
+For the other clients, `llm-loopback config codex` and `llm-loopback config antigravity`
+print the setup. If llm-loopback is installed in a virtual environment, use the absolute
+path to its `llm-loopback` executable.
+
+Then ask the agent, in the directory that holds the notebook:
+
+> Run lesson.ipynb with llm-loopback.
+
+The agent starts the run and receives each LLM request and `input()` prompt as a tool
+result. It writes the answer and sends it back, until the notebook finishes.
+
+## Usage
+
+### Commands
+
+| Command                         | What it does                                                |
+| ------------------------------- | ----------------------------------------------------------- |
+| `llm-loopback run NOTEBOOK`     | Run the code cells, answering every call with a CLI         |
+| `llm-loopback inspect NOTEBOOK` | List the cells and mark LLM calls, input and install lines  |
+| `llm-loopback mcp`              | Serve the MCP tools on stdio for an agent CLI               |
+| `llm-loopback config CLIENT`    | Print how to register the MCP server with a client          |
+
+Useful options for `run`:
+
+| Option                   | Meaning                                                        |
+| ------------------------ | -------------------------------------------------------------- |
+| `--cells 1,3,5-8`        | Run only these cells; numbers are positions shown by `inspect` |
+| `--output PATH`          | Save the executed notebook                                     |
+| `--python PATH`          | Python executable for the kernel                               |
+| `--continue-on-error`    | Keep going after a cell fails                                  |
+| `--allow-installs`       | Run `!pip install` lines instead of skipping them              |
+| `--cell-timeout SECONDS` | Time limit per cell, `0` for none (default 600)                |
+
+`run` exits with `0` when every cell succeeds, `1` when a cell fails, `2` for a usage error
+and `130` when interrupted. See `llm-loopback run --help` for every option.
+
+`mcp` takes `--root DIR` to limit which notebooks the agent can open (default: the current
+directory), `--routes SPEC` for default routes and `--python PATH` for the kernel.
+
+### Routes
+
+A route sends one provider's calls to a backend.
+
+- Providers: `openai`, `anthropic` (or `claude`), `gemini` (or `google`).
+- Backends: `session`, `claude`, `codex`, `agy` (or `antigravity`).
+
+```bash
+# Claude Code answers everything except OpenAI calls, which go to Codex CLI.
+llm-loopback run lesson.ipynb --backend claude --route openai=codex
+
+# Defaults for every command, overridden by --backend and --route.
+export LLM_LOOPBACK_ROUTES="openai=codex,anthropic=claude,gemini=agy"
+```
+
+In MCP runs, providers without a route stay in the session. In terminal runs, every
+provider needs a CLI backend.
+
+### MCP tools
+
+| Tool               | Purpose                                                |
+| ------------------ | ------------------------------------------------------ |
+| `list_notebooks`   | Find `.ipynb` files under the root                     |
+| `inspect_notebook` | Show the cells of a notebook                           |
+| `run_notebook`     | Start a run and wait for the first request or the end  |
+| `respond`          | Answer a pending LLM request or `input()` prompt       |
+| `run_status`       | Wait for progress on a run                             |
+| `stop_run`         | Stop a run and shut down its kernel                    |
+
+## Notebook compatibility
+
+Supported:
+
+- **OpenAI SDK:** Chat Completions and the Responses API, sync, async and streaming.
+- **Anthropic SDK:** Messages, including `messages.stream()`.
+- **Google GenAI SDK:** `generate_content`, streaming and chat sessions.
+- **LangChain:** `ChatOpenAI`, `ChatAnthropic` and `ChatGoogleGenerativeAI` with `invoke`,
+  `stream`, `batch`, their async forms, and chains built on them.
+- **Input:** `input()` is relayed to you. `getpass()` receives the placeholder key, so key
+  prompts need no answer.
+- **Colab helpers:** `google.colab.userdata.get()` returns the placeholder key for provider
+  keys, and `drive.mount()` is skipped with a warning.
+- **Install lines:** `!pip install` and `%pip install` lines are skipped by default.
+  Install the notebook's packages beforehand, or pass `--allow-installs`.
+
+Not supported yet:
+
+- tool calling and structured output, such as `bind_tools`, `with_structured_output` and
+  agents built on them;
+- embeddings, images, audio and token counting;
+- other `google.colab` modules.
+
+Replies are approximations of a real API response. Streaming delivers the whole reply as
+one chunk, `n` > 1 returns copies of one reply, sampling parameters are ignored, and token
+usage is estimated.
+
+## Security and privacy
+
+- The local endpoint listens on `127.0.0.1` only and accepts only requests that carry a
+  random per-run token.
+- The kernel starts without your provider API keys or base URLs, even if they are set in
+  your shell.
+- Prompts leave your machine only through the agent CLI you choose, under that CLI's own
+  sign-in and terms.
+- Headless CLIs run without a shell, in an empty temporary directory, and without provider
+  credentials in their environment. Claude Code runs with its tools disabled, Codex in a
+  read-only sandbox and Antigravity with `--sandbox`.
+- llm-loopback writes nothing to disk except the notebook you ask for with `--output`.
+- In session mode, request content is presented to the agent as untrusted data. A
+  notebook can still try to steer the agent, so run only notebooks you trust.
 
 ## What llm-loopback is not
 
 - **Not a model benchmark.** In session mode one model answers every provider's calls, so
   the output is not what the named model would produce. Use headless routing or real API
   keys to compare models.
-- **Not a sandbox.** Notebook code runs with your user's permissions. Run only notebooks you
-  trust.
+- **Not a sandbox.** Notebook code runs with your user's permissions.
 - **Not affiliated** with OpenAI, Anthropic, Google or Project Jupyter. Product names are
   used only to describe compatibility.
 
-## Data flow and privacy
-
-These are design commitments for the first release:
-
-- The local endpoint listens on `127.0.0.1` only.
-- Prompts leave your machine only through the agent CLI you choose, under that CLI's own
-  sign-in and terms.
-- Requests and responses are logged under a local `.llm-loopback/` directory for debugging.
-  It is ignored by git; delete it when you no longer need it.
-- llm-loopback never asks for provider API keys and never prints any part of one.
-
 ## Roadmap
 
-- [ ] **M1: Relay core.** Package the request broker, the client hook bridge, per-provider
-      headless routing and the MCP server from the prototype. Move notebook-specific names
-      into configuration, and add a command that writes client settings.
-- [ ] **M2: Kernel and endpoint.** Run cells in a Jupyter kernel and serve OpenAI- and
-      Anthropic-compatible endpoints: text responses, single-chunk streaming and relayed
-      `input()`.
-- [ ] **M3: Gemini endpoint.** Serve the Google GenAI API shape and confirm the LangChain
-      path.
-- [ ] **Later, optional: tool calling.** Let the session model produce tool calls so agent
-      notebooks can run.
-
-## Installation
-
-Not published yet. To work on the code, see [CONTRIBUTING.md](CONTRIBUTING.md).
+- [x] Run notebooks in a Jupyter kernel with OpenAI, Anthropic and Gemini endpoints.
+- [x] Route each provider to the agent session or a headless CLI.
+- [ ] Publish to PyPI.
+- [ ] Tool calling, so agent notebooks can run.
+- [ ] Windows support.
 
 ## Contributing
 
