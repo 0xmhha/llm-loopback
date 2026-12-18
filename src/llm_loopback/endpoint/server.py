@@ -6,11 +6,13 @@ Every request is authenticated with a per-run token, normalized to a
 
 from __future__ import annotations
 
+import contextlib
 import hmac
 import json
 import logging
 import re
 import secrets
+import socket
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -144,6 +146,32 @@ class _HTTPServer(ThreadingHTTPServer):
     def __init__(self, address: tuple[str, int], owner: LoopbackServer) -> None:
         super().__init__(address, _Handler)
         self.owner = owner
+        self._connections: set[socket.socket] = set()
+        self._connections_lock = threading.Lock()
+        self._closing = False
+
+    def track(self, connection: socket.socket) -> None:
+        """Remember an open client connection so `close_connections` can end it."""
+        with self._connections_lock:
+            if not self._closing:
+                self._connections.add(connection)
+                return
+        # Accepted just before the server closed: end it now instead of serving it.
+        _shutdown_socket(connection)
+
+    def untrack(self, connection: socket.socket) -> None:
+        """Forget a client connection whose handler has finished."""
+        with self._connections_lock:
+            self._connections.discard(connection)
+
+    def close_connections(self) -> None:
+        """End every open client connection, so idle keep-alive handlers stop waiting."""
+        with self._connections_lock:
+            self._closing = True
+            connections = list(self._connections)
+            self._connections.clear()
+        for connection in connections:
+            _shutdown_socket(connection)
 
     def handle_error(self, request: object, client_address: object) -> None:
         """Log connection-level failures without a traceback or request details."""
@@ -158,6 +186,16 @@ class _Handler(BaseHTTPRequestHandler):
     server: _HTTPServer
     _body_read = False
     _headers_sent = False
+
+    def setup(self) -> None:
+        """Start serving a connection and register it with the server."""
+        super().setup()
+        self.server.track(self.connection)
+
+    def finish(self) -> None:
+        """Unregister the connection, then flush and close it."""
+        self.server.untrack(self.connection)
+        super().finish()
 
     def log_message(self, format: str, *args: object) -> None:
         """Drop access logging: request lines can carry the token in a query string."""
@@ -430,6 +468,13 @@ class _Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
 
+def _shutdown_socket(connection: socket.socket) -> None:
+    """Shut down both directions of a client socket; a socket already closed is fine."""
+    # OSError means the peer or the handler closed it first; nothing is left to end.
+    with contextlib.suppress(OSError):
+        connection.shutdown(socket.SHUT_RDWR)
+
+
 def _too_large(limit: int) -> str:
     return f"Request body exceeds the {limit} byte limit."
 
@@ -522,6 +567,7 @@ class LoopbackServer:
             return
         httpd.shutdown()
         httpd.server_close()
+        httpd.close_connections()
         if thread is not None:
             thread.join(timeout=_SHUTDOWN_JOIN_SECONDS)
 

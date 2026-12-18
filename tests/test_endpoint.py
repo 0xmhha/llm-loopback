@@ -159,6 +159,29 @@ def test_closed_server_refuses_connections(recorder: Recorder) -> None:
         http.client.HTTPConnection("127.0.0.1", port, timeout=2).request("GET", "/v1/models")
 
 
+def _handler_threads() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if "process_request_thread" in t.name]
+
+
+def test_close_ends_idle_keep_alive_connections(recorder: Recorder) -> None:
+    before = set(_handler_threads())
+    srv = LoopbackServer(recorder)
+    srv.start()
+    connection = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
+    try:
+        connection.request("GET", "/v1/models", headers={"Authorization": f"Bearer {srv.token}"})
+        response = connection.getresponse()
+        response.read()
+        assert response.status == 200
+        # The client keeps the connection open, so its handler waits for the next request.
+        srv.close()
+        for thread in set(_handler_threads()) - before:
+            thread.join(timeout=2)
+            assert not thread.is_alive()
+    finally:
+        connection.close()
+
+
 # --- auth --------------------------------------------------------------------------------
 
 
