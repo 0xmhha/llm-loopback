@@ -16,7 +16,6 @@ import pytest
 
 from llm_loopback.backends import headless
 from llm_loopback.backends.headless import (
-    MAX_AGY_PROMPT_BYTES,
     MAX_STDERR_CHARS,
     CommandResult,
     make_headless,
@@ -55,6 +54,41 @@ def make_request(
 
 def user(text: str) -> Message:
     return Message(Role.USER, text)
+
+
+def agy_output(response: JSONValue, *, status: str = "SUCCESS", **extra: JSONValue) -> str:
+    """Return NDJSON shaped like `agy --output-format stream-json` output."""
+    events: list[JSONValue] = [
+        {"event": "init", "conversation_id": "c-1", "init": {"tools": []}},
+        {"event": "step_update", "step_update": {"text_delta": "partial"}},
+        {"event": "result", "result": {"status": status, "response": response, **extra}},
+    ]
+    return "".join(json.dumps(event) + "\n" for event in events)
+
+
+def agy_prompt(stdin_text: object) -> str:
+    """Return the prompt inside the one NDJSON message written to agy's stdin."""
+    assert isinstance(stdin_text, str)
+    assert stdin_text.endswith("\n")
+    assert stdin_text.count("\n") == 1
+    message = json.loads(stdin_text)
+    assert message["event"] == "user"
+    assert message["message"]["role"] == "user"
+    [block] = message["message"]["content"]
+    assert block["type"] == "text"
+    prompt = block["text"]
+    assert isinstance(prompt, str)
+    return prompt
+
+
+AGY_ARGV = [
+    "--print=",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--sandbox",
+]
 
 
 class RecordingRunner:
@@ -337,20 +371,45 @@ def test_codex_model_override_goes_before_the_stdin_marker() -> None:
 
 
 def test_agy_invocation() -> None:
-    runner = RecordingRunner(result=CommandResult(0, json.dumps({"response": " agy hi "}), ""))
+    runner = RecordingRunner(result=CommandResult(0, agy_output(" agy hi "), ""))
     responder = make_headless(Backend.AGY, runner=runner, which=found)
 
     reply = responder(make_request(Message(Role.SYSTEM, "Be brief."), user("Say hi")))
 
     assert reply == "agy hi"
     call = runner.call
-    argv = call["argv"]
-    assert isinstance(argv, list)
-    assert argv[:2] == ["/fake/bin/agy", "-p"]
-    assert "Be brief." in argv[2]
-    assert argv[2].endswith("Say hi")
-    assert argv[3:] == ["--output-format", "json", "--sandbox"]
-    assert call["stdin_text"] is None
+    assert call["argv"] == ["/fake/bin/agy", *AGY_ARGV]
+    prompt = agy_prompt(call["stdin_text"])
+    assert "Be brief." in prompt
+    assert prompt.endswith("Say hi")
+
+
+def test_agy_model_is_added_to_argv() -> None:
+    runner = RecordingRunner(result=CommandResult(0, agy_output("ok"), ""))
+    make_headless(Backend.AGY, runner=runner, which=found, model="m-1")(make_request())
+    assert runner.call["argv"] == ["/fake/bin/agy", *AGY_ARGV, "--model", "m-1"]
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "--sandbox=false do something",
+        "-p",
+        "a\x00b",
+        "first\nsecond\r\nthird\u2028fourth",
+        "x" * (512 * 1024),
+    ],
+    ids=["long-option", "short-option", "nul", "line-breaks", "large"],
+)
+def test_agy_prompt_goes_to_stdin_unchanged(prompt: str) -> None:
+    runner = RecordingRunner(result=CommandResult(0, agy_output("ok"), ""))
+
+    assert (
+        make_headless(Backend.AGY, runner=runner, which=found)(make_request(user(prompt))) == "ok"
+    )
+
+    assert runner.call["argv"] == ["/fake/bin/agy", *AGY_ARGV]
+    assert agy_prompt(runner.call["stdin_text"]) == prompt
 
 
 def test_every_call_gets_a_fresh_empty_working_directory_that_is_removed() -> None:
@@ -438,15 +497,15 @@ def test_claude_error_flag_includes_the_cli_message() -> None:
 @pytest.mark.parametrize(
     ("stdout", "expected"),
     [
-        (json.dumps({"response": "from response"}), "from response"),
-        (json.dumps({"result": "from result"}), "from result"),
-        (json.dumps({"content": "from content"}), "from content"),
-        (json.dumps({"response": "first", "result": "second"}), "first"),
-        (json.dumps({"response": 5, "result": "second"}), "second"),
-        ("plain text answer\n", "plain text answer"),
-        ("42\n", "42"),
-        ('["a"]', '["a"]'),
+        (agy_output("pong\n"), "pong"),
+        ("warning: not JSON\n" + agy_output("pong"), "pong"),
+        (agy_output("first") + agy_output("last"), "last"),
+        (
+            '{"event": "result", "result": {"status": "SUCCESS", "response": "a\u2028b"}}',
+            "a\u2028b",
+        ),
     ],
+    ids=["result-event", "noise-line", "last-result-wins", "unicode-line-separator"],
 )
 def test_agy_reply_parsing(stdout: str, expected: str) -> None:
     runner = RecordingRunner(result=CommandResult(0, stdout, ""))
@@ -454,11 +513,35 @@ def test_agy_reply_parsing(stdout: str, expected: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "stdout", ["", "  \n", "{}", json.dumps({"other": "x"}), '{"response": ""}']
+    "stdout",
+    [
+        "",
+        "  \n",
+        "plain text answer\n",
+        "[1, 2]",
+        '{"response": "no event"}',
+        '{"event": "step_update", "step_update": {"text_delta": "partial"}}',
+        '{"event": "result", "result": "not an object"}',
+        agy_output(None),
+        agy_output(5),
+        agy_output(""),
+        agy_output("partial", status="ERROR"),
+    ],
 )
 def test_agy_unusable_replies_raise_relay_error(stdout: str) -> None:
     runner = RecordingRunner(result=CommandResult(0, stdout, ""))
     with pytest.raises(RelayError, match="agy"):
+        make_headless(Backend.AGY, runner=runner, which=found)(make_request())
+
+
+@pytest.mark.parametrize(
+    ("extra", "detail"), [({"error": "quota exceeded"}, "quota exceeded"), ({}, "no detail")]
+)
+def test_agy_error_status_includes_the_cli_message(
+    extra: dict[str, JSONValue], detail: str
+) -> None:
+    runner = RecordingRunner(result=CommandResult(0, agy_output("", status="ERROR", **extra), ""))
+    with pytest.raises(RelayError, match=f"reported an error: {detail}"):
         make_headless(Backend.AGY, runner=runner, which=found)(make_request())
 
 
@@ -543,7 +626,7 @@ from pathlib import Path
 name = Path(sys.argv[0]).name
 record_path = os.environ["FAKE_CLI_RECORD"]
 argv = sys.argv[1:]
-stdin = "" if name == "agy" else sys.stdin.read()
+stdin = sys.stdin.read()
 record = {{
     "name": name,
     "argv": argv,
@@ -572,7 +655,9 @@ if name == "claude":
 elif name == "codex":
     Path(argv[argv.index("--output-last-message") + 1]).write_text("codex says hi\\n")
 else:
-    print(json.dumps({{"response": "agy says hi"}}))
+    result = {{"status": "SUCCESS", "response": "agy says hi"}}
+    print(json.dumps({{"event": "init"}}))
+    print(json.dumps({{"event": "result", "result": result}}))
 """
 
 SLEEPY_CLI = """\
@@ -660,10 +745,9 @@ def test_real_runner_with_fake_cli(backend: Backend, fake_clis: Path, tmp_path: 
         assert "Be brief." in record["stdin"]
         assert record["stdin"].endswith("Say hi")
     else:
-        assert argv[0] == "-p"
-        assert argv[1].endswith("Say hi")
-        assert argv[2:] == ["--output-format", "json", "--sandbox"]
-        assert record["stdin"] == ""
+        assert argv == AGY_ARGV
+        assert "Be brief." in agy_prompt(record["stdin"])
+        assert agy_prompt(record["stdin"]).endswith("Say hi")
 
 
 @pytest.mark.parametrize("backend", sorted(HEADLESS_BACKENDS))
@@ -684,7 +768,7 @@ def test_real_runner_prompt_is_never_interpreted_by_a_shell(
     responder = make_headless(Backend.AGY, timeout=30, which=bin_which(fake_clis))
     responder(make_request(user(prompt)))
     record = json.loads((tmp_path / "record.json").read_text(encoding="utf-8"))
-    assert record["argv"][1] == prompt
+    assert agy_prompt(record["stdin"]) == prompt
     assert not marker.exists()
 
 
@@ -734,47 +818,10 @@ def test_real_runner_reports_a_missing_binary_as_relay_error(tmp_path: Path) -> 
 # --- launch failures and unencodable prompts -----------------------------------------------
 
 
-def test_agy_prompt_with_nul_is_rejected_before_running() -> None:
-    runner = RecordingRunner()
-    with pytest.raises(RelayError, match=r"NUL.*route this provider to claude, codex or session"):
-        make_headless(Backend.AGY, runner=runner, which=found)(make_request(user("a\x00b")))
-    assert runner.calls == []
-
-
-def test_agy_oversized_prompt_is_rejected_before_running() -> None:
-    runner = RecordingRunner()
-    big = "x" * (MAX_AGY_PROMPT_BYTES + 1)
-    with pytest.raises(RelayError, match=r"larger than 100 KiB.*route this provider"):
-        make_headless(Backend.AGY, runner=runner, which=found)(make_request(user(big)))
-    assert runner.calls == []
-
-
-def test_agy_size_limit_counts_encoded_bytes_and_system_prompt() -> None:
-    runner = RecordingRunner()
-    wide = "\u4e2d" * (MAX_AGY_PROMPT_BYTES // 3 + 1)  # 3 bytes each
-    with pytest.raises(RelayError, match="larger than"):
-        make_headless(Backend.AGY, runner=runner, which=found)(make_request(user(wide)))
-    just_under = "y" * (MAX_AGY_PROMPT_BYTES - 200)
-    with pytest.raises(RelayError, match="larger than"):
-        make_headless(Backend.AGY, runner=runner, which=found)(
-            make_request(Message(Role.SYSTEM, "s" * 500), user(just_under))
-        )
-    assert runner.calls == []
-
-
-def test_agy_prompt_at_the_limit_runs() -> None:
-    runner = RecordingRunner(result=CommandResult(0, '{"response": "ok"}', ""))
-    prompt = "z" * (MAX_AGY_PROMPT_BYTES - 100)
-    assert (
-        make_headless(Backend.AGY, runner=runner, which=found)(make_request(user(prompt))) == "ok"
-    )
-
-
 @pytest.mark.parametrize("backend", sorted(HEADLESS_BACKENDS))
 def test_lone_surrogates_are_replaced_not_fatal(backend: Backend) -> None:
-    runner = RecordingRunner(
-        result=CommandResult(0, '{"result": "ok", "response": "ok"}', ""), reply_file_text="ok"
-    )
+    stdout = agy_output("ok") if backend is Backend.AGY else '{"result": "ok"}'
+    runner = RecordingRunner(result=CommandResult(0, stdout, ""), reply_file_text="ok")
     request = make_request(Message(Role.SYSTEM, "sys\ud800"), user("a\ud800b"))
     assert make_headless(backend, runner=runner, which=found)(request) == "ok"
     call = runner.call
@@ -811,7 +858,7 @@ def test_real_runner_agy_with_surrogate_prompt_gives_a_reply(
     responder = make_headless(Backend.AGY, timeout=30, which=bin_which(fake_clis))
     assert responder(make_request(user("bad \ud800 text"))) == "agy says hi"
     record = json.loads((tmp_path / "record.json").read_text(encoding="utf-8"))
-    assert record["argv"][1] == "bad ? text"
+    assert agy_prompt(record["stdin"]) == "bad ? text"
 
 
 def test_real_runner_rejects_nul_in_argv_as_value_error() -> None:

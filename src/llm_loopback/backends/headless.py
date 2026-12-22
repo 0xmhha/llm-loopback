@@ -1,6 +1,6 @@
 """Headless CLI backends: answer one request with a one-shot agent CLI process.
 
-Each call runs `claude -p`, `codex exec` or `agy -p` in a new empty temporary directory,
+Each call runs `claude -p`, `codex exec` or `agy --print` in a new empty temporary directory,
 without a shell, using the CLI's own sign-in. Provider API keys are removed from the
 environment so a CLI never falls back to a key, and so `claude` does not refuse to run
 because it was started from inside another Claude Code session.
@@ -56,16 +56,13 @@ _TEMP_PREFIX = "llm-loopback-"
 _PARENT_SESSION_ENV = "CLAUDECODE"
 """Set by Claude Code in child processes; `claude -p` refuses to start while it is set."""
 _SYSTEM_PROMPT_FILE_MODE = 0o600
-MAX_AGY_PROMPT_BYTES = 100 * 1024
-"""Largest prompt passed to `agy` as an argument; operating systems cap argument size."""
-_ROUTE_ELSEWHERE_HINT = "route this provider to claude, codex or session instead"
 
 _EXECUTABLES: Mapping[Backend, str] = {
     Backend.CLAUDE: "claude",
     Backend.CODEX: "codex",
     Backend.AGY: "agy",
 }
-_AGY_REPLY_KEYS = ("response", "result", "content")
+_AGY_SUCCESS_STATUS = "SUCCESS"
 
 _HEADERS: Mapping[Role, str] = {
     Role.USER: "[User]",
@@ -405,17 +402,22 @@ def _agy_invocation(
     executable: str, system: str | None, prompt: str, model: str | None, scratch: Path
 ) -> _Invocation:
     del scratch
+    # The empty `--print=` value selects print mode; the prompt goes to stdin as one NDJSON
+    # line, so it never appears on the command line.
     argv = [
         executable,
-        "-p",
-        _with_system_prompt(system, prompt),
+        "--print=",
+        "--input-format",
+        "stream-json",
         "--output-format",
-        "json",
+        "stream-json",
         "--sandbox",
     ]
     if model:
         argv += ["--model", model]
-    return _Invocation(tuple(argv), stdin_text=None)
+    content = [{"type": "text", "text": _with_system_prompt(system, prompt)}]
+    message = {"event": "user", "message": {"role": "user", "content": content}}
+    return _Invocation(tuple(argv), stdin_text=json.dumps(message) + "\n")
 
 
 def _encodable(text: str) -> str:
@@ -454,19 +456,35 @@ def _parse_codex(result: CommandResult, reply_file: Path | None) -> str:
         raise ValueError("the CLI wrote no last-message file") from exc
 
 
+def _find_agy_result(stdout: str) -> dict[str, JSONValue] | None:
+    """Return the body of the last `result` event in agy's NDJSON output."""
+    found: dict[str, JSONValue] | None = None
+    # Split on newlines only: a JSON string may hold other Unicode line separators.
+    for line in stdout.split("\n"):
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("event") == "result":
+            body = event.get("result")
+            if isinstance(body, dict):
+                found = body
+    return found
+
+
 def _parse_agy(result: CommandResult, reply_file: Path | None) -> str:
     del reply_file
-    try:
-        payload = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        return result.stdout
-    if not isinstance(payload, dict):
-        return result.stdout
-    for key in _AGY_REPLY_KEYS:
-        value = payload.get(key)
-        if isinstance(value, str):
-            return value
-    raise ValueError("JSON output has none of 'response', 'result' or 'content'")
+    body = _find_agy_result(result.stdout)
+    if body is None:
+        raise ValueError("output has no result event")
+    if body.get("status") != _AGY_SUCCESS_STATUS:
+        error = body.get("error")
+        detail = _tail(error) if isinstance(error, str) else "no detail"
+        raise ValueError(f"the CLI reported an error: {detail}")
+    reply = body.get("response")
+    if not isinstance(reply, str):
+        raise ValueError("the result event has no 'response' text")
+    return reply
 
 
 _InvocationBuilder = Callable[[str, str | None, str, str | None, Path], _Invocation]
@@ -529,7 +547,6 @@ class _HeadlessResponder:
                 f"{self._name} CLI not found on PATH; install it and sign in, or route to "
                 "another backend"
             )
-        self._check_prompt_fits(system, prompt)
         work_dir = Path(tempfile.mkdtemp(prefix=_TEMP_PREFIX))
         scratch_dir = Path(tempfile.mkdtemp(prefix=_TEMP_PREFIX))
         try:
@@ -541,22 +558,6 @@ class _HeadlessResponder:
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
             shutil.rmtree(scratch_dir, ignore_errors=True)
-
-    def _check_prompt_fits(self, system: str | None, prompt: str) -> None:
-        """Reject prompts that cannot be passed to `agy` as one argument."""
-        if self._backend is not Backend.AGY:
-            return
-        text = _with_system_prompt(system, prompt)
-        if "\x00" in text:
-            raise RelayError(
-                f"agy takes the prompt as an argument, which cannot hold a NUL character; "
-                f"{_ROUTE_ELSEWHERE_HINT}"
-            )
-        if len(text.encode("utf-8")) > MAX_AGY_PROMPT_BYTES:
-            raise RelayError(
-                f"agy takes the prompt as an argument and this prompt is larger than "
-                f"{MAX_AGY_PROMPT_BYTES // 1024} KiB; {_ROUTE_ELSEWHERE_HINT}"
-            )
 
     def _run(self, invocation: _Invocation, work_dir: Path) -> CommandResult:
         try:
