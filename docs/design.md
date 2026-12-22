@@ -355,15 +355,17 @@ CLI invocation rules:
 - **codex:** `codex exec --skip-git-repo-check --sandbox read-only --color never
   --output-last-message <file> -`; the prompt is read from stdin. The reply is the file
   content.
-- **agy:** `agy -p <prompt> --output-format json --sandbox`. The reply is `response`,
-  `result` or `content` from the JSON, or the raw text.
+- **agy:** `agy --print= --input-format stream-json --output-format stream-json
+  --sandbox` plus `--model` when given. The empty `--print=` value selects print mode. The
+  prompt is written to stdin as one NDJSON line,
+  `{"event":"user","message":{"role":"user","content":[{"type":"text","text":"..."}]}}`,
+  so it never appears on the command line. The reply is `response` of the `result` event;
+  a missing `result` event or a status other than `SUCCESS` raises `RelayError`.
 - A missing executable, non-zero exit, timeout or empty reply raises `RelayError`. Its
   message names the backend and includes at most the last 500 characters of stderr.
 - A `CommandRunner` raises `TimeoutError` when the timeout expires (after killing the
   process group) and `OSError` when the process cannot start. The backend converts both,
   and any other launch failure such as a NUL byte in an argument, to `RelayError`.
-- Because agy takes the prompt as an argument, a prompt with a NUL byte or over 100 KiB is
-  rejected with a `RelayError` that suggests routing the provider elsewhere.
 
 Module `llm_loopback.backends.session`:
 

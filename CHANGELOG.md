@@ -19,3 +19,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   CLIs.
 - MCP server for session mode, and the `llm-loopback` command with `run`, `inspect`, `mcp`
   and `config`.
+
+### Changed
+
+- The `agy` backend sends the prompt on stdin instead of the command line, which removes the
+  100 KiB and NUL-character limits.
