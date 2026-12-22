@@ -18,7 +18,7 @@ Reports in these areas are especially welcome:
 - the local endpoint accepting connections from outside the loopback interface;
 - requests or responses reaching anything other than the agent CLI the user configured;
 - API keys or other secrets appearing in logs, runtime files or tool output;
-- hook handlers that let notebook content run commands in the agent session.
+- MCP tool results that let notebook content run commands through the agent session.
 
 Notebook code itself is out of scope. llm-loopback runs notebooks with the user's
 permissions by design, so run only notebooks you trust.

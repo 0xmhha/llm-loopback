@@ -527,6 +527,23 @@ Tools (all return JSON objects):
 - Errors (unknown run, bad route spec, path outside root, notebook errors) are returned as
   tool errors with a short message.
 
+Session replies travel through `respond`, not through client hooks (a prompt-submit hook
+that injects requests and a stop hook that picks the reply out of the final message).
+The reasons:
+
+- Antigravity has no prompt-submit hook. MCP tools work the same way in all three clients.
+- A stop hook runs as a separate process, so it would have to hand the reply over through
+  files or a second local server. llm-loopback writes nothing to disk except an executed
+  notebook when asked to.
+- A stop hook waits only as long as the client's hook timeout, while a cell waits for its
+  reply until it arrives or the run stops. `run_status` and `respond` can be called again.
+- `respond` takes the request id and the reply as arguments, so no reply text has to be
+  parsed out of free-form output.
+
+The cost: the agent has to call `respond` itself, requests are not injected into the
+conversation, and nothing blocks the agent's own tools while it writes a reply. The
+`instructions` text is the only guard against notebook text steering the agent.
+
 ## 6. Security design
 
 | Threat                                                   | Control                                                       |
