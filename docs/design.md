@@ -155,7 +155,8 @@ flowchart LR
 - The endpoint listens on `127.0.0.1` only and rejects requests without the run token.
 - Prompts leave the machine only through the CLI that a route names, under that CLI's own
   sign-in. Session mode keeps them inside the agent conversation the learner already uses.
-- llm-loopback writes nothing to disk except an executed notebook when asked to.
+- llm-loopback keeps nothing on disk except an executed notebook when asked to and, where
+  neither the runtime nor the temp directory is private, an empty cache directory (5.4).
 - Provider keys are never read, logged or printed. The kernel receives placeholders.
 
 ## 5. Module specifications
@@ -346,21 +347,36 @@ CLI invocation rules:
 
 - Never use a shell. Pass the prompt on stdin when the CLI supports it; system prompts go
   to a temporary file with mode 0600 when the CLI accepts one, otherwise into the prompt.
-- Run in a new empty temporary directory, so the CLI has no project files or project
-  settings to pick up.
+- Run in a new empty directory, removed after the call, so the CLI has no project files or
+  project settings to pick up.
+- CLIs also read instruction files from the directories above their working directory. On
+  Linux and macOS the directory is therefore created only under a parent that the current
+  user owns, where neither it nor any directory above it is writable by group or others
+  (`llm_loopback.backends.workdir`). The first such choice wins: `$XDG_RUNTIME_DIR`, the
+  system temp directory (per-user by default on macOS), then `llm-loopback` in the cache
+  directory (`$XDG_CACHE_HOME`, else `~/Library/Caches` on macOS or `~/.cache`). The last
+  one is created with mode 0700 and kept, empty between calls; a symlink there is refused.
+  With no safe choice the call raises `RelayError`. A shared `/tmp` is never safe, nor is
+  any directory below it. Windows uses the system temp directory, which is per-user. ACLs
+  are not inspected.
 - **claude:** `claude -p --output-format json --no-session-persistence --tools ""
-  --strict-mcp-config` plus `--system-prompt-file` and `--model` when given; the prompt
-  is read from stdin; `CLAUDECODE` is removed from the environment so the CLI does not
-  refuse to run nested. The reply is the `result` field.
+  --strict-mcp-config --safe-mode` plus `--system-prompt-file` and `--model` when given;
+  the prompt is read from stdin; `CLAUDECODE` is removed from the environment so the CLI
+  does not refuse to run nested. `--safe-mode` turns off `CLAUDE.md` files, hooks, plugins
+  and other customizations, and needs a Claude Code version that has the option. The reply
+  is the `result` field.
 - **codex:** `codex exec --skip-git-repo-check --sandbox read-only --color never
-  --output-last-message <file> -`; the prompt is read from stdin. The reply is the file
-  content.
+  --config project_doc_max_bytes=0 --output-last-message <file> -`; the prompt is read from
+  stdin. The config value stops project `AGENTS.md` files from loading; the user's own file
+  in the Codex home directory is not affected by it. The reply is the file content.
 - **agy:** `agy --print= --input-format stream-json --output-format stream-json
   --sandbox` plus `--model` when given. The empty `--print=` value selects print mode. The
   prompt is written to stdin as one NDJSON line,
   `{"event":"user","message":{"role":"user","content":[{"type":"text","text":"..."}]}}`,
   so it never appears on the command line. The reply is `response` of the `result` event;
-  a missing `result` event or a status other than `SUCCESS` raises `RelayError`.
+  a missing `result` event or a status other than `SUCCESS` raises `RelayError`. Its help
+  lists no option that skips instruction files, so only the choice of working directory
+  protects it.
 - A missing executable, non-zero exit, timeout or empty reply raises `RelayError`. Its
   message names the backend and includes at most the last 500 characters of stderr.
 - A `CommandRunner` raises `TimeoutError` when the timeout expires (after killing the
@@ -555,6 +571,7 @@ conversation, and nothing blocks the agent's own tools while it writes a reply. 
 | Notebook text steers the agent (prompt injection)        | Tool results mark request content as data; instructions forbid tool use |
 | Agent runs notebooks outside the workspace               | MCP paths confined to `root`                                   |
 | Headless CLI acts on files or loads project settings     | Empty temporary working directory, no tools, read-only sandbox |
+| Another user plants instruction files above the CLI      | Private parent for the working directory; CLI options that skip them |
 | Command injection through prompts                        | No shell; argument lists; prompts on stdin where supported    |
 | Large or malformed requests                              | Body size limit, strict JSON parsing, provider-shaped errors  |
 | Secrets in logs or errors                                | No request logging; stderr tails only; token never echoed     |

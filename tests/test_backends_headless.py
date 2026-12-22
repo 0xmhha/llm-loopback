@@ -293,7 +293,7 @@ def test_claude_invocation(monkeypatch: pytest.MonkeyPatch) -> None:
     call = runner.call
     argv = call["argv"]
     assert isinstance(argv, list)
-    assert argv[:8] == [
+    assert argv[:9] == [
         "/fake/bin/claude",
         "-p",
         "--output-format",
@@ -302,6 +302,7 @@ def test_claude_invocation(monkeypatch: pytest.MonkeyPatch) -> None:
         "--tools",
         "",
         "--strict-mcp-config",
+        "--safe-mode",
     ]
     assert "--model" not in argv
     assert "gpt-4o" not in argv
@@ -343,12 +344,14 @@ def test_codex_invocation(monkeypatch: pytest.MonkeyPatch) -> None:
     argv = call["argv"]
     assert isinstance(argv, list)
     assert argv[:2] == ["/fake/bin/codex", "exec"]
-    assert argv[2:8] == [
+    assert argv[2:10] == [
         "--skip-git-repo-check",
         "--sandbox",
         "read-only",
         "--color",
         "never",
+        "--config",
+        "project_doc_max_bytes=0",
         "--output-last-message",
     ]
     assert argv[-1] == "-"
@@ -726,7 +729,7 @@ def test_real_runner_with_fake_cli(backend: Backend, fake_clis: Path, tmp_path: 
     assert cwd.resolve() != Path.cwd().resolve()
     argv = record["argv"]
     if backend is Backend.CLAUDE:
-        assert argv[:7] == [
+        assert argv[:8] == [
             "-p",
             "--output-format",
             "json",
@@ -734,6 +737,7 @@ def test_real_runner_with_fake_cli(backend: Backend, fake_clis: Path, tmp_path: 
             "--tools",
             "",
             "--strict-mcp-config",
+            "--safe-mode",
         ]
         assert record["stdin"] == "Say hi"
         assert record["system_text"] == "Be brief."
