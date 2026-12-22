@@ -24,3 +24,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - The `agy` backend sends the prompt on stdin instead of the command line, which removes the
   100 KiB and NUL-character limits.
+
+### Security
+
+- Headless CLIs no longer run below a directory that other users can write,
+  such as a shared `/tmp`, and `claude` and `codex` skip instruction files.

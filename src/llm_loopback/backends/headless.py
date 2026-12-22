@@ -1,9 +1,9 @@
 """Headless CLI backends: answer one request with a one-shot agent CLI process.
 
-Each call runs `claude -p`, `codex exec` or `agy --print` in a new empty temporary directory,
-without a shell, using the CLI's own sign-in. Provider API keys are removed from the
-environment so a CLI never falls back to a key, and so `claude` does not refuse to run
-because it was started from inside another Claude Code session.
+Each call runs `claude -p`, `codex exec` or `agy --print` in a new empty directory that only
+the current user can reach from above, without a shell, using the CLI's own sign-in. Provider
+API keys are removed from the environment so a CLI never falls back to a key, and so `claude`
+does not refuse to run because it was started from inside another Claude Code session.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Protocol
 
+from llm_loopback.backends.workdir import default_work_parent
 from llm_loopback.contracts import (
     HEADLESS_BACKENDS,
     PROVIDER_ENV_VARS,
@@ -365,6 +366,8 @@ def _claude_invocation(
         "--tools",
         "",
         "--strict-mcp-config",
+        # No CLAUDE.md, hooks, plugins or other customizations.
+        "--safe-mode",
     ]
     if system is not None:
         system_file = scratch / "system-prompt.txt"
@@ -387,6 +390,9 @@ def _codex_invocation(
         "read-only",
         "--color",
         "never",
+        # Load no project AGENTS.md files.
+        "--config",
+        "project_doc_max_bytes=0",
         "--output-last-message",
         str(reply_file),
     ]
@@ -519,7 +525,9 @@ class _HeadlessResponder:
         runner: CommandRunner,
         which: Callable[[str], str | None],
         model: str | None,
+        work_parent: Callable[[], Path | None],
     ) -> None:
+        self._work_parent = work_parent
         self._backend = backend
         self._name = backend.value
         self._timeout = timeout
@@ -547,7 +555,7 @@ class _HeadlessResponder:
                 f"{self._name} CLI not found on PATH; install it and sign in, or route to "
                 "another backend"
             )
-        work_dir = Path(tempfile.mkdtemp(prefix=_TEMP_PREFIX))
+        work_dir = Path(tempfile.mkdtemp(prefix=_TEMP_PREFIX, dir=self._work_parent()))
         scratch_dir = Path(tempfile.mkdtemp(prefix=_TEMP_PREFIX))
         try:
             invocation = _BUILDERS[self._backend](
@@ -604,6 +612,7 @@ def make_headless(
     runner: CommandRunner | None = None,
     which: Callable[[str], str | None] = shutil.which,
     model: str | None = None,
+    work_parent: Callable[[], Path | None] = default_work_parent,
 ) -> LLMResponder:
     """Return a responder that answers each request with a one-shot CLI process.
 
@@ -614,6 +623,8 @@ def make_headless(
         which: Finds an executable on PATH; a test seam.
         model: A model name for the CLI's `--model`. The notebook's own model name is never
             forwarded, so None lets the CLI use its default.
+        work_parent: Returns the directory to create each working directory in; a test
+            seam.
 
     Raises:
         ValueError: `backend` is not a headless backend.
@@ -626,4 +637,5 @@ def make_headless(
         runner=runner if runner is not None else subprocess_runner,
         which=which,
         model=model,
+        work_parent=work_parent,
     )
