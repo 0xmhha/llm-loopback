@@ -36,7 +36,7 @@ body:
     attributes:
       label: Relay mode
       options:
-        - Session (MCP tools and hooks)
+        - Session (MCP tools)
         - Headless CLI
         - Not sure
     validations:

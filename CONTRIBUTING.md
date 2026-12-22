@@ -62,7 +62,7 @@ imperative mood, for example `feat: route Gemini requests to agy`. Common types 
 ## Pull requests
 
 1. Fork the repository and branch from `main`. Name the branch after the change, such as
-   `feat/anthropic-endpoint` or `fix/hook-timeout`.
+   `feat/anthropic-endpoint` or `fix/stream-keepalive`.
 2. Make the change and add tests.
 3. Run the checks above.
 4. Add a line under "Unreleased" in [CHANGELOG.md](CHANGELOG.md) for user-visible changes.
