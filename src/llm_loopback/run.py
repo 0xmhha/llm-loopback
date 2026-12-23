@@ -37,6 +37,7 @@ from llm_loopback.contracts import (
     RunSnapshot,
     RunState,
     kernel_env_remove,
+    loopback_proxy_env,
     new_request_id,
 )
 from llm_loopback.endpoint import LoopbackServer
@@ -214,6 +215,8 @@ class Run:
         self._results: list[CellResult] = []
         self._relays: list[RelayEvent] = []
         self._server: ServerLike | None = None
+        self._token = ""
+        """Kept after the endpoint closes: a stopped cell can still deliver its outputs."""
         self._router: Router | None = None
         self._kernel: KernelLike | None = None
 
@@ -323,6 +326,7 @@ class Run:
 
     def _finish(self, state: RunState, error: str | None) -> None:
         """Record the final state once. A stop request always wins over other outcomes."""
+        error = _redact(error, self._token) if error else error
         with self._cond:
             if self._final_state is None:
                 self._final_state = RunState.STOPPED if self._stop_event.is_set() else state
@@ -397,12 +401,13 @@ class Run:
         server = self._server_factory(router)
         with self._cond:
             self._server = server
+            self._token = server.token
         server.start()
 
         kernel = self._kernel_factory(
             python=options.python,
             cwd=options.cwd or notebook.path.parent,
-            env_overrides=server.kernel_env(),
+            env_overrides={**loopback_proxy_env(os.environ), **server.kernel_env()},
             env_remove=kernel_env_remove(os.environ),
             extra_pythonpath=[colab_shim_path()] if options.colab_shim else [],
         )
@@ -442,10 +447,6 @@ class Run:
                 return RunState.ERROR, _describe_failure(result)
         return RunState.DONE, None
 
-    def _token(self) -> str:
-        server = self._server
-        return server.token if server is not None else ""
-
     def _build_headless(self, backend: Backend) -> LLMResponder:
         return self._headless_factory(backend, timeout=self._options.headless_timeout)
 
@@ -477,7 +478,7 @@ class Run:
             return None
 
         def relay(output: CellOutput) -> None:
-            self._call_observer(observer, index, _redact_output(output, self._token()))
+            self._call_observer(observer, index, _redact_output(output, self._token))
 
         return relay
 
@@ -495,7 +496,7 @@ class Run:
 
         A cell cancelled by an input failure also gets the reason.
         """
-        token = self._token()
+        token = self._token
         result = replace(
             result,
             outputs=tuple(_redact_output(output, token) for output in result.outputs),

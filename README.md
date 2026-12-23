@@ -217,11 +217,15 @@ usage is estimated.
 
 - The local endpoint listens on `127.0.0.1` only and accepts only requests that carry a
   random per-run token.
-- The kernel starts without your provider API keys or base URLs, agent CLI sign-in tokens,
-  and LangSmith keys and tracing switches, even if they are set in your shell. Other
-  variables, such as a search API key, are passed on.
-- Prompts leave your machine only through the agent CLI you choose, under that CLI's own
-  sign-in and terms.
+- The kernel does not inherit your shell's provider, agent CLI and LangSmith variables, such
+  as `OPENAI_*`, `ANTHROPIC_*`, `CLAUDE_*` and `LANGSMITH_*`. Model names like
+  `OPENAI_MODEL` and other variables, such as a search API key, are passed on.
+- llm-loopback sends prompts only to the agent CLI you choose, under that CLI's own sign-in
+  and terms. Notebook code can still send data elsewhere, for example when it or a `.env`
+  file it loads turns on LangSmith tracing.
+- If your shell sets an HTTP proxy, calls to the local endpoint bypass it. A proxy that is set
+  only in the system settings of macOS or Windows is not bypassed, so SDK calls may go through
+  it. Set `HTTP_PROXY` in the shell as well to avoid that.
 - Headless CLIs run without a shell, in an empty temporary directory, and without provider
   credentials in their environment. Request text is treated as untrusted:
   - Claude Code runs with its tools, slash commands and skills disabled, and does not read

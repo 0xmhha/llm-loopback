@@ -46,6 +46,7 @@ __all__ = [
     "RunSnapshot",
     "RunState",
     "kernel_env_remove",
+    "loopback_proxy_env",
     "new_request_id",
     "parse_backend",
     "parse_routes",
@@ -157,36 +158,57 @@ The kernel gets placeholder values from the local endpoint instead, so notebook 
 sees a real key and never reaches a real provider by accident.
 """
 
-_KERNEL_ONLY_ENV_VARS: frozenset[str] = frozenset(
-    {
-        "AWS_BEARER_TOKEN_BEDROCK",
-        "LANGCHAIN_TRACING",
-        "LANGCHAIN_TRACING_V2",
-        "LANGSMITH_TRACING",
-        "LANGSMITH_TRACING_V2",
-    }
+_KERNEL_BLOCKED_NAME = re.compile(
+    r"AWS_BEARER_TOKEN_BEDROCK"
+    r"|(?:OPENAI|AZURE_(?:AI|API|OPENAI)|ANTHROPIC|CLAUDE|CODEX|GEMINI|AGY|ANTIGRAVITY"
+    r"|GOOGLE_(?:AI|API|GEMINI|GENAI|GENERATIVE_AI|VERTEX)|VERTEX|VERTEXAI"
+    r"|LANGCHAIN|LANGSMITH)_\w+"
 )
-"""Names that `_KERNEL_SECRET_NAME` does not match but the kernel must not inherit either.
+"""Settings of the providers, the agent CLIs and LangSmith, by name.
 
-The tracing switches would make LangChain send every prompt and reply to LangSmith.
+The SDKs read many of them: keys, custom headers, proxies, gateways and tracing switches can
+each send a prompt or the endpoint token somewhere else. Blocking the whole prefix also covers
+names that a later SDK version adds.
 """
-_KERNEL_SECRET_NAME = re.compile(
-    r"(?:OPENAI|AZURE_OPENAI|ANTHROPIC|CLAUDE_CODE|CODEX|GEMINI|GOOGLE_GEMINI|GOOGLE_GENAI"
-    r"|GOOGLE_VERTEX|VERTEX|VERTEXAI|LANGCHAIN|LANGSMITH)"
-    r"_(?:\w+_)?(?:KEY|TOKEN|SECRET|BASE|URL|ENDPOINT|ENDPOINTS)"
-)
-"""Credentials and endpoints of the providers, the agent CLIs and LangSmith, by name."""
+_KERNEL_ALLOWED_NAME = re.compile(r"\w+_MODEL(?:_ID|_NAME)?")
+"""Model choices, which notebooks read themselves."""
+
+_PROXY_ENV_VARS: frozenset[str] = frozenset({"http_proxy", "all_proxy"})
+_NO_PROXY_ENV_VARS: tuple[str, ...] = ("no_proxy", "NO_PROXY")
+_NO_PROXY_ALL = "*"
+_LOOPBACK_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost")
 
 
 def kernel_env_remove(names: Iterable[str]) -> frozenset[str]:
     """Return the variables that the notebook kernel must not inherit.
 
-    The result has every name in `PROVIDER_ENV_VARS`, the tracing switches, and each of
-    `names` that looks like a credential or endpoint of a provider, an agent CLI or
-    LangSmith. The agent CLIs themselves still get their own sign-in variables.
+    The result has every name in `PROVIDER_ENV_VARS`, and each of `names` that belongs to a
+    provider, an agent CLI or LangSmith and is not a model name. The agent CLIs themselves
+    still get their own sign-in variables.
     """
-    matched = {name for name in names if _KERNEL_SECRET_NAME.fullmatch(name)}
-    return PROVIDER_ENV_VARS | _KERNEL_ONLY_ENV_VARS | matched
+    blocked = {
+        name
+        for name in names
+        if _KERNEL_BLOCKED_NAME.fullmatch(name) and not _KERNEL_ALLOWED_NAME.fullmatch(name)
+    }
+    return PROVIDER_ENV_VARS | blocked
+
+
+def loopback_proxy_env(environ: Mapping[str, str]) -> dict[str, str]:
+    """Return the variables that keep loopback calls away from the proxy set in `environ`.
+
+    The provider SDKs send even `127.0.0.1` requests to an HTTP proxy unless `NO_PROXY` names
+    the host. The result is empty without a proxy, because setting `NO_PROXY` alone would make
+    Python ignore the proxy in the system settings.
+    """
+    if not any(value and name.lower() in _PROXY_ENV_VARS for name, value in environ.items()):
+        return {}
+    # Clients differ in which spelling they read, so both get the hosts of both.
+    current = [environ.get(name, "").strip().strip(",") for name in _NO_PROXY_ENV_VARS]
+    if _NO_PROXY_ALL in current:
+        return dict.fromkeys(_NO_PROXY_ENV_VARS, _NO_PROXY_ALL)
+    bypass = ",".join(dict.fromkeys(filter(None, (*current, *_LOOPBACK_HOSTS))))
+    return dict.fromkeys(_NO_PROXY_ENV_VARS, bypass)
 
 
 def parse_backend(name: str) -> Backend:

@@ -11,6 +11,7 @@ from llm_loopback.contracts import (
     Role,
     RouteSpecError,
     kernel_env_remove,
+    loopback_proxy_env,
     new_request_id,
     parse_backend,
     parse_routes,
@@ -109,28 +110,84 @@ def test_new_request_id_is_unique_hex() -> None:
 @pytest.mark.parametrize(
     "name",
     [
-        "ANTHROPIC_FOUNDRY_API_KEY",
+        "AGY_TOKEN",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "ANTHROPIC_IDENTITY_TOKEN_FILE",
+        "ANTHROPIC_PROXY",
+        "ANTIGRAVITY_API_KEY",
         "AWS_BEARER_TOKEN_BEDROCK",
+        "AZURE_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "CLAUDE_API_KEY",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "CODEX_API_KEY",
+        "GOOGLE_AI_STUDIO_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GENAI_DEFAULT_HEADERS",
+        "GOOGLE_GENAI_USE_ENTERPRISE",
+        "GOOGLE_GENERATIVE_AI_API_KEY",
         "GOOGLE_VERTEX_BASE_URL",
         "LANGCHAIN_API_KEY",
         "LANGCHAIN_TRACING_V2",
         "LANGSMITH_ENDPOINT",
+        "LANGSMITH_GATEWAY",
+        "LANGSMITH_PROFILE",
         "LANGSMITH_TRACING",
         "OPENAI_ADMIN_KEY",
         "OPENAI_API_KEY",
+        "OPENAI_API_KEY_2",
+        "OPENAI_CUSTOM_HEADERS",
+        "OPENAI_PROXY",
+        "VERTEX_API_KEY",
     ],
 )
-def test_kernel_env_remove_covers_credentials_and_tracing(name: str) -> None:
+def test_kernel_env_remove_covers_credentials_and_redirects(name: str) -> None:
     assert name in kernel_env_remove([name])
 
 
 @pytest.mark.parametrize(
-    "name", ["PATH", "OPENAI_MODEL", "TAVILY_API_KEY", "LANGSMITH_PROJECT", "MY_OPENAI_API_KEY"]
+    "name",
+    [
+        "PATH",
+        "OPENAI_MODEL",
+        "OPENAI_STRONG_MODEL",
+        "ANTHROPIC_MODEL_ID",
+        "GEMINI_MODEL_NAME",
+        "GOOGLE_MODEL",
+        "TAVILY_API_KEY",
+        "MY_OPENAI_API_KEY",
+        "HTTP_PROXY",
+        "LLM_LOOPBACK_ROUTES",
+    ],
 )
 def test_kernel_env_remove_keeps_other_variables(name: str) -> None:
     assert name not in kernel_env_remove([name])
+
+
+@pytest.mark.parametrize(
+    ("environ", "expected"),
+    [
+        ({}, None),
+        ({"HTTPS_PROXY": "http://p:1"}, None),
+        ({"HTTP_PROXY": ""}, None),
+        ({"NO_PROXY": "a.example"}, None),
+        ({"HTTP_PROXY": "http://p:1", "NO_PROXY": "*"}, "*"),
+        ({"HTTP_PROXY": "http://p:1"}, "127.0.0.1,localhost"),
+        ({"all_proxy": "http://p:1"}, "127.0.0.1,localhost"),
+        ({"http_proxy": "http://p:1", "NO_PROXY": "a.example,"}, "a.example,127.0.0.1,localhost"),
+        (
+            {"http_proxy": "http://p:1", "no_proxy": "low.example", "NO_PROXY": "up.example"},
+            "low.example,up.example,127.0.0.1,localhost",
+        ),
+        (
+            {"http_proxy": "http://p:1", "no_proxy": "a.example", "NO_PROXY": "a.example"},
+            "a.example,127.0.0.1,localhost",
+        ),
+    ],
+)
+def test_loopback_calls_bypass_the_proxy(environ: dict[str, str], expected: str | None) -> None:
+    wanted = {} if expected is None else {"no_proxy": expected, "NO_PROXY": expected}
+    assert loopback_proxy_env(environ) == wanted
 
 
 def test_kernel_env_remove_always_has_the_provider_names() -> None:

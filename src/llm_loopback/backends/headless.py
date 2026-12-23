@@ -199,8 +199,10 @@ _HEADERS: Mapping[Role, str] = {
     Role.ASSISTANT: "[Assistant]",
     Role.TOOL: "[Tool]",
 }
-_HEADER_LINE = re.compile(r"^\[(?:User|Assistant|Tool)\]", re.MULTILINE)
-_SECTION_LINE = re.compile(r"^\[(?:System instructions|Request)\]", re.MULTILINE)
+_LINE_START = r"(?:\A|(?<=[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]))"
+"""Start of a line after any character that `str.splitlines` treats as a line break."""
+_HEADER_LINE = re.compile(_LINE_START + r"\[(?:User|Assistant|Tool|System instructions|Request)\]")
+_SECTION_LINE = re.compile(_LINE_START + r"\[(?:System instructions|Request)\]")
 _TRANSCRIPT_INSTRUCTION = (
     "Write only the next assistant reply to this conversation, without any header."
 )
@@ -525,7 +527,10 @@ def _escape_slash(prompt: str) -> str:
 def _with_system_prompt(system: str | None, prompt: str) -> str:
     if system is None:
         return prompt
-    return f"[System instructions]\n{system}\n\n[Request]\n{_indent_headers(prompt, _SECTION_LINE)}"
+    # The prompt may be a transcript whose own role headers must stay.
+    system_text = _indent_headers(system, _HEADER_LINE)
+    request_text = _indent_headers(prompt, _SECTION_LINE)
+    return f"[System instructions]\n{system_text}\n\n[Request]\n{request_text}"
 
 
 def _claude_invocation(

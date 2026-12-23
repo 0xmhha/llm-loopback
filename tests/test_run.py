@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -267,6 +268,9 @@ def test_kernel_is_configured_from_options_and_server(
     harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("LANGSMITH_API_KEY", "x")
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.example:1")
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
     run = harness.make_run(options(python="/opt/py", cwd=tmp_path, cell_timeout=42.0))
 
     finish(run)
@@ -276,8 +280,13 @@ def test_kernel_is_configured_from_options_and_server(
     assert kernel.kwargs["cwd"] == tmp_path
     env_remove = kernel.kwargs["env_remove"]
     assert isinstance(env_remove, frozenset)
-    assert env_remove >= PROVIDER_ENV_VARS | {"LANGSMITH_API_KEY", "LANGSMITH_TRACING"}
-    assert kernel.kwargs["env_overrides"] == harness.servers[0].kernel_env()
+    assert env_remove >= PROVIDER_ENV_VARS | {"LANGSMITH_API_KEY"}
+    bypass = "127.0.0.1,localhost"
+    assert kernel.kwargs["env_overrides"] == {
+        **harness.servers[0].kernel_env(),
+        "no_proxy": bypass,
+        "NO_PROXY": bypass,
+    }
     assert kernel.kwargs["extra_pythonpath"] == [colab_shim_path()]
     assert [call.timeout for call in kernel.calls] == [42.0, 42.0, 42.0]
 
@@ -522,6 +531,41 @@ def test_the_token_is_removed_from_outputs_and_errors(harness: Harness) -> None:
     assert streamed == [expected]
     assert snapshot.cells[0].error_value == f"bad key {REDACTED_TOKEN}"
     assert TOKEN not in (snapshot.error or "")
+
+
+def test_the_token_is_removed_from_outputs_that_arrive_after_a_stop(harness: Harness) -> None:
+    streamed: list[CellOutput] = []
+
+    def script(call: Call) -> CellResult:
+        output = CellOutput(OutputKind.STREAM, f"key={TOKEN}")
+        with contextlib.suppress(RelayError):
+            call.on_input(InputRequest(new_request_id(), "Name? "))
+        assert call.on_output is not None
+        call.on_output(output)
+        return CellResult(call.index, CellStatus.CANCELLED, outputs=(output,))
+
+    harness.script = script
+    run = harness.make_run(
+        options(cells=(1,)), on_output=lambda _index, output: streamed.append(output)
+    )
+    run.start()
+    assert run.wait(WAIT).state is RunState.WAITING
+
+    snapshot = run.stop()
+
+    expected = CellOutput(OutputKind.STREAM, f"key={REDACTED_TOKEN}")
+    assert streamed == [expected]
+    assert snapshot.cells[0].outputs == (expected,)
+
+
+def test_the_token_is_removed_from_a_kernel_error(harness: Harness) -> None:
+    def script(call: Call) -> CellResult:
+        raise KernelError(f"kernel died: OPENAI_API_KEY={TOKEN}")
+
+    harness.script = script
+    run = harness.make_run(options(cells=(1,)))
+    assert finish(run) is RunState.ERROR
+    assert run.snapshot().error == f"kernel died: OPENAI_API_KEY={REDACTED_TOKEN}"
 
 
 def test_password_prompt_in_terminal_mode_gets_the_token(harness: Harness) -> None:
