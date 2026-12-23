@@ -74,15 +74,30 @@ _EXECUTABLES: Mapping[Backend, str] = {
 }
 _AGY_SUCCESS_STATUS = "SUCCESS"
 _AGY_TOOL_STEP = "tool"
-_AGY_STEP_DONE = "DONE"
-"""State of a step that ran; a denied tool call ends as `ERROR`."""
-_CODEX_TEXT_ITEMS = frozenset({"agent_message", "reasoning", "error", "todo_list", "tool_call"})
-"""Codex event items of a run in which no tool did anything.
+_AGY_STEP_ERROR = "ERROR"
+_AGY_DENIAL_PREFIXES = ("tool call denied by pre-tool hook", "permission check failed for ")
+"""Start of the error of a tool call that the hook or a deny rule stopped.
 
-A `tool_call` item only says that the model asked. A command, file change, MCP call or web
-search that Codex starts has an item type of its own.
+A tool that ran and then failed also ends as `ERROR`, with an error of its own.
 """
-_TOOL_USED_MESSAGE = "the reply was dropped because the CLI used a tool"
+_CODEX_TEXT_ITEMS = frozenset({"agent_message", "reasoning", "error", "todo_list"})
+"""Codex event items of a run in which the model called no tool."""
+_CODEX_TOOL_CALL_ITEM = "tool_call"
+_CODEX_MESSAGE_TOOLS = frozenset(
+    {
+        "message_user",
+        "request_user_input",
+        "request_user_input_async",
+        "send_message_to_user_async",
+    }
+)
+"""Codex tools that only address the user.
+
+A `tool_call` item has no status, so a refused call to any other tool cannot be told from one
+that ran.
+"""
+_CODEX_FINAL_EVENT = "turn.completed"
+_TOOL_CALLED_MESSAGE = "the reply was dropped because the model called a tool"
 
 _SLASH_COMMAND_PREFIX = "/"
 _SLASH_COMMAND_ESCAPE = "\n"
@@ -636,14 +651,20 @@ def _refuse_codex_tool_use(events: Iterable[Mapping[str, JSONValue]]) -> None:
     """Raise ValueError for an event that is not part of a plain text answer."""
     for event in events:
         item = event.get("item")
-        if isinstance(item, dict) and item.get("type") not in _CODEX_TEXT_ITEMS:
-            raise ValueError(f"{_TOOL_USED_MESSAGE}: {item.get('type')}")
+        if not isinstance(item, dict) or item.get("type") in _CODEX_TEXT_ITEMS:
+            continue
+        name = item.get("type")
+        if name == _CODEX_TOOL_CALL_ITEM:
+            name = item.get("tool")
+            if name in _CODEX_MESSAGE_TOOLS:
+                continue
+        raise ValueError(f"{_TOOL_CALLED_MESSAGE}: {name}")
 
 
 def _parse_codex(result: CommandResult, reply_file: Path | None) -> str:
     events = _json_events(result.stdout)
-    if not events:
-        raise ValueError("output has no events, so tool use cannot be ruled out")
+    if not any(event.get("type") == _CODEX_FINAL_EVENT for event in events):
+        raise ValueError(f"output has no {_CODEX_FINAL_EVENT} event")
     _refuse_codex_tool_use(events)
     if reply_file is None:
         raise ValueError("no reply file")
@@ -664,15 +685,26 @@ def _find_agy_result(events: Iterable[Mapping[str, JSONValue]]) -> dict[str, JSO
 
 
 def _refuse_agy_tool_use(events: Iterable[Mapping[str, JSONValue]]) -> None:
-    """Raise ValueError if a tool call went through instead of being denied."""
+    """Raise ValueError unless every tool call ended with a denial."""
+    last_updates: dict[str, dict[str, JSONValue]] = {}
     for event in events:
         step = event.get("step_update")
-        if (
-            isinstance(step, dict)
-            and step.get("step_type") == _AGY_TOOL_STEP
-            and step.get("state") == _AGY_STEP_DONE
-        ):
-            raise ValueError(f"{_TOOL_USED_MESSAGE}: {step.get('tool_name')}")
+        if isinstance(step, dict) and step.get("step_type") == _AGY_TOOL_STEP:
+            last_updates[str(step.get("step_index"))] = step
+    for step in last_updates.values():
+        if not _agy_step_was_denied(step):
+            raise ValueError(f"{_TOOL_CALLED_MESSAGE}: {step.get('tool_name')}")
+
+
+def _agy_step_was_denied(step: Mapping[str, JSONValue]) -> bool:
+    info = step.get("tool_info")
+    error = info.get("error") if isinstance(info, dict) else None
+    message = error.get("message") if isinstance(error, dict) else None
+    return (
+        step.get("state") == _AGY_STEP_ERROR
+        and isinstance(message, str)
+        and message.startswith(_AGY_DENIAL_PREFIXES)
+    )
 
 
 def _parse_agy(result: CommandResult, reply_file: Path | None) -> str:

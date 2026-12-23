@@ -231,8 +231,9 @@ usage is estimated.
     connectors turned off, without the MCP servers in your `config.toml`, and saves no
     session file. A prompt that names one of your skills as `$skill` still adds that skill's
     text to the request.
-  - If Antigravity or Codex reports that a tool ran anyway, the reply is dropped and the
-    notebook gets an error.
+  - As a second check, the reply is dropped and the notebook gets an error if Antigravity
+    or Codex reports a tool call that may have run. With Codex this can also happen when the
+    call was refused. The check cannot undo what a tool did.
   - A prompt that starts with `/` reaches the model as text, not as a CLI command.
 - llm-loopback keeps nothing on disk except the notebook you ask for with `--output`. While
   it runs, private temporary files hold the kernel's connection details and, for some CLIs,

@@ -76,6 +76,13 @@ def agy_output(response: JSONValue, *, status: str = "SUCCESS", **extra: JSONVal
     return "".join(json.dumps(event) + "\n" for event in events)
 
 
+def ok_output(backend: Backend) -> str:
+    """Return the stdout of a successful run of the given CLI that answers "ok"."""
+    if backend is Backend.CODEX:
+        return codex_output()
+    return agy_output("ok") if backend is Backend.AGY else '{"result": "ok"}'
+
+
 def agy_prompt(stdin_text: object) -> str:
     """Return the prompt inside the one NDJSON message written to agy's stdin."""
     assert isinstance(stdin_text, str)
@@ -424,7 +431,7 @@ def test_other_backends_get_no_extra_environment(
     backend: Backend, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("CLAUDE_CODE_DISABLE_ATTACHMENTS", raising=False)
-    runner = RecordingRunner(result=CommandResult(0, agy_output("ok"), ""), reply_file_text="ok")
+    runner = RecordingRunner(result=CommandResult(0, ok_output(backend), ""), reply_file_text="ok")
     make_headless(backend, runner=runner, which=found)(make_request())
     assert "CLAUDE_CODE_DISABLE_ATTACHMENTS" not in runner.call["env"]  # type: ignore[operator]
 
@@ -506,7 +513,7 @@ def test_agy_with_an_old_or_unknown_version_never_sees_the_prompt(
 
 @pytest.mark.parametrize("backend", [Backend.CLAUDE, Backend.CODEX])
 def test_other_backends_are_not_asked_for_a_version(backend: Backend) -> None:
-    runner = RecordingRunner(result=CommandResult(0, CLAUDE_OK, ""), reply_file_text="ok")
+    runner = RecordingRunner(result=CommandResult(0, ok_output(backend), ""), reply_file_text="ok")
     make_headless(backend, runner=runner, which=found)(make_request())
     assert runner.version_calls == 0
 
@@ -527,7 +534,7 @@ def test_codex_reply_is_dropped_when_a_tool_ran(item: str) -> None:
     runner = RecordingRunner(
         result=CommandResult(0, codex_output(item), ""), reply_file_text="secret file content"
     )
-    with pytest.raises(RelayError, match=f"used a tool: {item}") as info:
+    with pytest.raises(RelayError, match=f"called a tool: {item}") as info:
         make_headless(Backend.CODEX, runner=runner, which=found)(make_request())
     assert "secret" not in str(info.value)
 
@@ -535,7 +542,7 @@ def test_codex_reply_is_dropped_when_a_tool_ran(item: str) -> None:
 @pytest.mark.parametrize(
     ("line", "message"),
     [
-        ('{"item": {"type": "command_execution", "command": "a\u2028b"}}', "used a tool"),
+        ('{"item": {"type": "command_execution", "command": "a\u2028b"}}', "called a tool"),
         ('{"item": ' + "[" * 200_000 + "]" * 200_000 + "}", "nested too deeply"),
     ],
     ids=["unicode-line-separator", "deep-nesting"],
@@ -547,30 +554,91 @@ def test_a_tool_event_cannot_hide_in_an_odd_line(line: str, message: str) -> Non
         make_headless(Backend.CODEX, runner=runner, which=found)(make_request())
 
 
-def test_codex_reply_is_kept_when_tool_requests_were_refused() -> None:
-    stdout = codex_output("error", "reasoning", "todo_list", "tool_call")
+def test_codex_reply_is_kept_when_no_tool_was_called() -> None:
+    stdout = codex_output("error", "reasoning", "todo_list")
     runner = RecordingRunner(result=CommandResult(0, stdout, ""), reply_file_text="ok")
     assert make_headless(Backend.CODEX, runner=runner, which=found)(make_request()) == "ok"
 
 
-@pytest.mark.parametrize("stdout", ["", "plain text\n", "[1]\n"])
-def test_codex_reply_without_events_is_refused(stdout: str) -> None:
+@pytest.mark.parametrize(
+    ("tool", "dropped"),
+    [("send_message_to_user_async", False), ("message_user", False), ("exec", True), (None, True)],
+)
+def test_codex_tool_call_items_are_judged_by_name(tool: str | None, dropped: bool) -> None:
+    item: dict[str, JSONValue] = {"id": "i", "type": "tool_call"}
+    if tool is not None:
+        item["tool"] = tool
+    stdout = json.dumps({"type": "item.completed", "item": item}) + "\n" + codex_output()
     runner = RecordingRunner(result=CommandResult(0, stdout, ""), reply_file_text="ok")
-    with pytest.raises(RelayError, match="no events"):
-        make_headless(Backend.CODEX, runner=runner, which=found)(make_request())
-
-
-@pytest.mark.parametrize(("state", "dropped"), [("DONE", True), ("ERROR", False)])
-def test_agy_reply_is_dropped_only_when_a_tool_ran(state: str, dropped: bool) -> None:
-    step = {"step_type": "tool", "state": state, "tool_name": "read_file"}
-    stdout = json.dumps({"event": "step_update", "step_update": step}) + "\n" + agy_output("ok")
-    runner = RecordingRunner(result=CommandResult(0, stdout, ""))
-    responder = make_headless(Backend.AGY, runner=runner, which=found)
+    responder = make_headless(Backend.CODEX, runner=runner, which=found)
     if dropped:
-        with pytest.raises(RelayError, match="used a tool: read_file"):
+        with pytest.raises(RelayError, match=f"called a tool: {tool}"):
             responder(make_request())
     else:
         assert responder(make_request()) == "ok"
+
+
+@pytest.mark.parametrize("stdout", ["", "plain text\n", "[1]\n", '{"type": "turn.started"}\n'])
+def test_codex_reply_without_a_final_event_is_refused(stdout: str) -> None:
+    runner = RecordingRunner(result=CommandResult(0, stdout, ""), reply_file_text="ok")
+    with pytest.raises(RelayError, match=r"no turn\.completed event"):
+        make_headless(Backend.CODEX, runner=runner, which=found)(make_request())
+
+
+HOOK_DENIAL = "tool call denied by pre-tool hook: llm-loopback runs agy without tools"
+RULE_DENIAL = 'permission check failed for read_file "/x": Matches user-configured deny rule.'
+
+
+@pytest.mark.parametrize(
+    ("updates", "dropped"),
+    [
+        ([("ACTIVE", None), ("ERROR", HOOK_DENIAL)], False),
+        ([("ACTIVE", None), ("ERROR", RULE_DENIAL)], False),
+        ([("ACTIVE", None), ("DONE", None)], True),
+        ([("ACTIVE", None)], True),
+        ([("ERROR", "file does not exist")], True),
+        ([("ERROR", f"no such file: {HOOK_DENIAL}")], True),
+        ([("ERROR", None)], True),
+    ],
+    ids=["hook", "rule", "ran", "unfinished", "ran-and-failed", "quoted-denial", "no-message"],
+)
+def test_agy_reply_is_kept_only_when_the_tool_call_was_denied(
+    updates: list[tuple[str, str | None]], dropped: bool
+) -> None:
+    lines = []
+    for state, message in updates:
+        info: dict[str, JSONValue] = {"name": "read_file"}
+        if message is not None:
+            info["error"] = {"type": "TOOL_ERROR", "message": message}
+        step: dict[str, JSONValue] = {
+            "step_index": 2,
+            "step_type": "tool",
+            "state": state,
+            "tool_name": "read_file",
+            "tool_info": info,
+        }
+        lines.append(json.dumps({"event": "step_update", "step_update": step}) + "\n")
+    result = CommandResult(0, "".join(lines) + agy_output("ok"), "")
+    responder = make_headless(Backend.AGY, runner=RecordingRunner(result=result), which=found)
+    if dropped:
+        with pytest.raises(RelayError, match="called a tool: read_file"):
+            responder(make_request())
+    else:
+        assert responder(make_request()) == "ok"
+
+
+def test_one_denied_agy_call_does_not_excuse_another() -> None:
+    steps: list[dict[str, JSONValue]] = [
+        {"step_index": 2, "state": "DONE", "tool_name": "read_file"},
+        {"step_index": 4, "state": "ERROR", "tool_info": {"error": {"message": HOOK_DENIAL}}},
+    ]
+    stdout = "".join(
+        json.dumps({"event": "step_update", "step_update": {"step_type": "tool", **step}}) + "\n"
+        for step in steps
+    )
+    runner = RecordingRunner(result=CommandResult(0, stdout + agy_output("ok"), ""))
+    with pytest.raises(RelayError, match="called a tool: read_file"):
+        make_headless(Backend.AGY, runner=runner, which=found)(make_request())
 
 
 def test_agy_model_is_added_to_argv() -> None:
@@ -666,7 +734,7 @@ def test_agy_hook_command_on_windows_uses_echo_without_cmd_metacharacters() -> N
 
 @pytest.mark.parametrize("backend", [Backend.CLAUDE, Backend.CODEX])
 def test_other_backends_get_no_workspace_files(backend: Backend) -> None:
-    runner = RecordingRunner(result=CommandResult(0, CLAUDE_OK, ""), reply_file_text="ok")
+    runner = RecordingRunner(result=CommandResult(0, ok_output(backend), ""), reply_file_text="ok")
     make_headless(backend, runner=runner, which=found)(make_request())
     assert runner.call["cwd_entries"] == []
     assert runner.hooks_text is None
@@ -681,8 +749,7 @@ def stdin_prompt(backend: Backend, stdin_text: object) -> str:
 
 @pytest.mark.parametrize("backend", sorted(HEADLESS_BACKENDS))
 def test_a_prompt_that_starts_with_a_slash_gets_a_leading_newline(backend: Backend) -> None:
-    output = agy_output("ok") if backend is Backend.AGY else CLAUDE_OK
-    runner = RecordingRunner(result=CommandResult(0, output, ""), reply_file_text="ok")
+    runner = RecordingRunner(result=CommandResult(0, ok_output(backend), ""), reply_file_text="ok")
     make_headless(backend, runner=runner, which=found)(make_request(user("/help me")))
     assert stdin_prompt(backend, runner.call["stdin_text"]) == "\n/help me"
 
@@ -1116,8 +1183,7 @@ def test_real_runner_reports_a_missing_binary_as_relay_error(tmp_path: Path) -> 
 
 @pytest.mark.parametrize("backend", sorted(HEADLESS_BACKENDS))
 def test_lone_surrogates_are_replaced_not_fatal(backend: Backend) -> None:
-    stdout = agy_output("ok") if backend is Backend.AGY else '{"result": "ok"}'
-    runner = RecordingRunner(result=CommandResult(0, stdout, ""), reply_file_text="ok")
+    runner = RecordingRunner(result=CommandResult(0, ok_output(backend), ""), reply_file_text="ok")
     request = make_request(Message(Role.SYSTEM, "sys\ud800"), user("a\ud800b"))
     assert make_headless(backend, runner=runner, which=found)(request) == "ok"
     call = runner.call

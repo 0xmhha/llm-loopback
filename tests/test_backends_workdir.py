@@ -199,7 +199,7 @@ def test_claude_runs_in_safe_mode_and_codex_loads_no_project_docs(root: Path) ->
         f"Path({str(record)!r}).write_text(json.dumps(sys.argv[1:]))\n"
         "if '--output-last-message' in sys.argv:\n"
         "    Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text('ok')\n"
-        "print(json.dumps({'result': 'ok'}))\n"
+        "print(json.dumps({'result': 'ok', 'type': 'turn.completed'}))\n"
     )
     cli.chmod(0o700)
     request = LLMRequest(
