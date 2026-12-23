@@ -605,6 +605,20 @@ def test_oversized_chunked_body_is_413(recorder: Recorder) -> None:
         conn.close()
 
 
+@pytest.mark.parametrize("size", ["-1", "+5", "0x5", "1_0", "", "zz"])
+def test_malformed_chunk_size_is_400(recorder: Recorder, size: str) -> None:
+    with LoopbackServer(recorder, max_body_bytes=64) as srv:
+        conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=TIMEOUT)
+        conn.putrequest("POST", "/v1/chat/completions")
+        conn.putheader("Authorization", f"Bearer {srv.token}")
+        conn.putheader("Transfer-Encoding", "chunked")
+        conn.endheaders()
+        conn.send(f"{size}\r\n".encode() + b"x" * 200)
+        assert conn.getresponse().status == 400
+        conn.close()
+    assert recorder.requests == []
+
+
 def test_chunked_request_body_is_accepted(server: LoopbackServer) -> None:
     conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=TIMEOUT)
     payload = json.dumps(CHAT_BODY).encode()

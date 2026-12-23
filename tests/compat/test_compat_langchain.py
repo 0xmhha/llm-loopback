@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 import anthropic
 import openai
 import pytest
@@ -12,6 +14,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_openai import ChatOpenAI
 
 from llm_loopback.contracts import Provider, Role
+from llm_loopback.endpoint import LoopbackServer
 
 from .conftest import REPLY, Recorder, assert_roles
 
@@ -58,6 +61,34 @@ def test_invoke(
     assert_roles(seen, [Role.SYSTEM, Role.USER])
     assert seen.system_prompt == "Answer in one sentence."
     assert seen.stream is False
+
+
+@pytest.fixture
+def elsewhere(monkeypatch: pytest.MonkeyPatch) -> Iterator[Recorder]:
+    """Point every redirect setting of the user's shell at another local server."""
+    recorder = Recorder()
+    with LoopbackServer(recorder) as other:
+        for name in ("no_proxy", "NO_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+        for name in ("HTTP_PROXY", "OPENAI_PROXY", "ANTHROPIC_PROXY", "LANGSMITH_GATEWAY"):
+            monkeypatch.setenv(name, other.base_url)
+        for name in ("OPENAI_CUSTOM_HEADERS", "ANTHROPIC_CUSTOM_HEADERS"):
+            monkeypatch.setenv(name, "Authorization: Bearer from-the-shell")
+        yield recorder
+
+
+@pytest.mark.parametrize(("factory", "provider", "model"), FACTORIES)
+def test_settings_of_the_shell_do_not_redirect_calls(
+    elsewhere: Recorder,  # before `kernel_env`, which cleans the environment up
+    kernel_env: dict[str, str],
+    recorder: Recorder,
+    factory: type[BaseChatModel],
+    provider: Provider,
+    model: str,
+) -> None:
+    assert factory().invoke(MESSAGES).text == REPLY
+    assert recorder.only().provider is provider
+    assert elsewhere.requests == []
 
 
 @pytest.mark.parametrize(("factory", "provider", "model"), FACTORIES)

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Iterator
 
 import pytest
 
-from llm_loopback.contracts import PROVIDER_ENV_VARS, LLMRequest, Role
+from llm_loopback.contracts import LLMRequest, Role, kernel_env_remove, loopback_proxy_env
 from llm_loopback.endpoint import LoopbackServer
 
 REPLY = "Paris is the capital of France."
@@ -44,9 +45,9 @@ def server(recorder: Recorder) -> Iterator[LoopbackServer]:
 @pytest.fixture
 def kernel_env(server: LoopbackServer, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     """Configure the process environment exactly like a notebook kernel's."""
-    for name in PROVIDER_ENV_VARS:
+    for name in kernel_env_remove(os.environ):
         monkeypatch.delenv(name, raising=False)
-    env = server.kernel_env()
+    env = {**loopback_proxy_env(os.environ), **server.kernel_env()}
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     return env

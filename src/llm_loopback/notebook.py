@@ -39,6 +39,8 @@ __all__ = [
 MIN_NBFORMAT: Final = 4
 FIRST_LINE_LIMIT: Final = 120
 SKIP_COMMENT_PREFIX: Final = "# [llm-loopback] skipped"
+MAX_NOTEBOOK_BYTES: Final = 100 * 1024 * 1024
+"""Largest notebook file that `load_notebook` reads."""
 _LINE_CONTINUATION: Final = "\\"
 _JSON_INDENT: Final = 1
 _DEFAULT_ERROR_NAME: Final = "Error"
@@ -138,17 +140,23 @@ def load_notebook(path: Path) -> Notebook:
         path: The `.ipynb` file.
 
     Raises:
-        NotebookError: The file is unreadable, is not valid JSON, has no `cells`, has an
-            unknown cell type, or has an nbformat older than 4.
+        NotebookError: The file is unreadable or too large, is not valid JSON, has no
+            `cells`, has an unknown cell type, or has an nbformat older than 4.
     """
     try:
-        text = path.read_text(encoding="utf-8")
+        with path.open("rb") as handle:
+            content = handle.read(MAX_NOTEBOOK_BYTES + 1)
+        if len(content) > MAX_NOTEBOOK_BYTES:
+            raise NotebookError(f"{path} is larger than {MAX_NOTEBOOK_BYTES} bytes")
+        text = content.decode("utf-8")
     except (OSError, UnicodeDecodeError) as error:
         raise NotebookError(f"cannot read notebook {path}: {error}") from error
     try:
         raw = json.loads(text)
     except json.JSONDecodeError as error:
         raise NotebookError(f"{path} is not valid JSON: {error}") from error
+    except RecursionError as error:
+        raise NotebookError(f"{path} is nested too deeply") from error
     if not isinstance(raw, dict):
         raise NotebookError(f"{path} is not a notebook: the top level must be a JSON object")
 

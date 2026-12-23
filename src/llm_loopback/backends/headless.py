@@ -199,6 +199,10 @@ _HEADERS: Mapping[Role, str] = {
     Role.ASSISTANT: "[Assistant]",
     Role.TOOL: "[Tool]",
 }
+_LINE_START = r"(?:\A|(?<=[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]))"
+"""Start of a line after any character that `str.splitlines` treats as a line break."""
+_HEADER_LINE = re.compile(_LINE_START + r"\[(?:User|Assistant|Tool|System instructions|Request)\]")
+_SECTION_LINE = re.compile(_LINE_START + r"\[(?:System instructions|Request)\]")
 _TRANSCRIPT_INSTRUCTION = (
     "Write only the next assistant reply to this conversation, without any header."
 )
@@ -443,12 +447,22 @@ def _describe_extras(request: LLMRequest) -> list[str]:
     return extras
 
 
+def _indent_headers(text: str, pattern: re.Pattern[str]) -> str:
+    """Indent the lines of `text` that look like our own headers.
+
+    Without this, a message could end its own part of the transcript and speak as another
+    role.
+    """
+    return pattern.sub(r" \g<0>", text)
+
+
 def render_prompt(request: LLMRequest) -> tuple[str | None, str]:
     """Return the system prompt and the prompt text for a request.
 
     A single plain user message is the prompt as it is. A longer conversation becomes a
     transcript with `[User]`, `[Assistant]` and `[Tool]` headers that ends with an
-    instruction to write only the next assistant reply. Tools and a response format, when
+    instruction to write only the next assistant reply. A line inside a message that looks
+    like such a header is indented by one space. Tools and a response format, when
     present, are described in plain text after the conversation.
     """
     turns = [message for message in request.messages if message.role is not Role.SYSTEM]
@@ -456,7 +470,10 @@ def render_prompt(request: LLMRequest) -> tuple[str | None, str]:
     if len(turns) == 1 and turns[0].role is Role.USER:
         sections = [turns[0].content, *extras]
     else:
-        transcript = "\n\n".join(f"{_HEADERS[turn.role]}\n{turn.content}" for turn in turns)
+        transcript = "\n\n".join(
+            f"{_HEADERS[turn.role]}\n{_indent_headers(turn.content, _HEADER_LINE)}"
+            for turn in turns
+        )
         sections = [transcript, *extras, _TRANSCRIPT_INSTRUCTION] if turns else []
     return request.system_prompt, "\n\n".join(section for section in sections if section)
 
@@ -510,7 +527,10 @@ def _escape_slash(prompt: str) -> str:
 def _with_system_prompt(system: str | None, prompt: str) -> str:
     if system is None:
         return prompt
-    return f"[System instructions]\n{system}\n\n[Request]\n{prompt}"
+    # The prompt may be a transcript whose own role headers must stay.
+    system_text = _indent_headers(system, _HEADER_LINE)
+    request_text = _indent_headers(prompt, _SECTION_LINE)
+    return f"[System instructions]\n{system_text}\n\n[Request]\n{request_text}"
 
 
 def _claude_invocation(

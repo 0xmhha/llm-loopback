@@ -105,6 +105,26 @@ def test_load_rejects_malformed_structure(tmp_path: Path, document: object, mess
         load_notebook(path)
 
 
+def test_load_rejects_a_file_over_the_size_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "big.ipynb"
+    path.write_text('{"cells": [], "metadata": {}, "nbformat": 4}', encoding="utf-8")
+    size = path.stat().st_size
+    monkeypatch.setattr("llm_loopback.notebook.MAX_NOTEBOOK_BYTES", size)
+    assert load_notebook(path).cells == ()
+    monkeypatch.setattr("llm_loopback.notebook.MAX_NOTEBOOK_BYTES", size - 1)
+    with pytest.raises(NotebookError, match="larger than"):
+        load_notebook(path)
+
+
+def test_load_rejects_very_deep_nesting(tmp_path: Path) -> None:
+    path = tmp_path / "deep.ipynb"
+    path.write_text("[" * 200_000 + "]" * 200_000, encoding="utf-8")
+    with pytest.raises(NotebookError, match="nested too deeply"):
+        load_notebook(path)
+
+
 def test_load_defaults_missing_metadata_and_source(tmp_path: Path) -> None:
     path = tmp_path / "min.ipynb"
     path.write_text(json.dumps({"cells": [{"cell_type": "code"}], "nbformat": 4}), encoding="utf-8")

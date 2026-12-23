@@ -60,6 +60,7 @@ _KEEPALIVE_FRAME: Final = b": keep-alive\n\n"
 _INTERNAL_MESSAGE: Final = "The server failed to answer the request."
 _UNAUTHORIZED_MESSAGE: Final = "Invalid or missing API key."
 
+_CHUNK_SIZE: Final = re.compile(rb"[0-9A-Fa-f]+")
 _GEMINI_PATH: Final = re.compile(
     r"^/(?:v1beta|v1)/models/(?P<model>[^/:]+):(?P<method>generateContent|streamGenerateContent)$"
 )
@@ -418,10 +419,10 @@ class _Handler(BaseHTTPRequestHandler):
         total = 0
         while True:
             line = self.rfile.readline(65537).split(b";", 1)[0].strip()
-            try:
-                size = int(line, 16)
-            except ValueError as exc:
-                raise _BodyError(HTTPStatus.BAD_REQUEST, "Invalid chunked encoding.") from exc
+            # int() alone also takes signs, `0x` and `_`; a negative size would read it all.
+            if not _CHUNK_SIZE.fullmatch(line):
+                raise _BodyError(HTTPStatus.BAD_REQUEST, "Invalid chunked encoding.")
+            size = int(line, 16)
             if size == 0:
                 while self.rfile.readline(65537).strip():  # skip trailers
                     pass
@@ -429,7 +430,10 @@ class _Handler(BaseHTTPRequestHandler):
             total += size
             if total > limit:
                 raise _BodyError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, _too_large(limit))
-            chunks.append(self.rfile.read(size))
+            chunk = self.rfile.read(size)
+            if len(chunk) != size:
+                raise _BodyError(HTTPStatus.BAD_REQUEST, "Request body ended early.")
+            chunks.append(chunk)
             self.rfile.readline(3)  # CRLF after each chunk
 
     # --- responses -------------------------------------------------------------------------
