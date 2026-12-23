@@ -35,7 +35,7 @@ from llm_loopback.contracts import (
     resolve_routes,
 )
 from llm_loopback.kernel import colab_shim_path
-from llm_loopback.run import Run, RunManager, _session_run
+from llm_loopback.run import REDACTED_TOKEN, Run, RunManager, _session_run
 
 FIXTURES = Path(__file__).parent / "fixtures" / "run"
 SIMPLE = FIXTURES / "simple_notebook.ipynb"
@@ -263,7 +263,10 @@ def test_runs_every_code_cell_and_releases_everything(harness: Harness) -> None:
     assert harness.log == ["kernel.shutdown", "server.close"]
 
 
-def test_kernel_is_configured_from_options_and_server(harness: Harness, tmp_path: Path) -> None:
+def test_kernel_is_configured_from_options_and_server(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LANGSMITH_API_KEY", "x")
     run = harness.make_run(options(python="/opt/py", cwd=tmp_path, cell_timeout=42.0))
 
     finish(run)
@@ -271,7 +274,9 @@ def test_kernel_is_configured_from_options_and_server(harness: Harness, tmp_path
     kernel = harness.kernels[0]
     assert kernel.kwargs["python"] == "/opt/py"
     assert kernel.kwargs["cwd"] == tmp_path
-    assert kernel.kwargs["env_remove"] == PROVIDER_ENV_VARS
+    env_remove = kernel.kwargs["env_remove"]
+    assert isinstance(env_remove, frozenset)
+    assert env_remove >= PROVIDER_ENV_VARS | {"LANGSMITH_API_KEY", "LANGSMITH_TRACING"}
     assert kernel.kwargs["env_overrides"] == harness.servers[0].kernel_env()
     assert kernel.kwargs["extra_pythonpath"] == [colab_shim_path()]
     assert [call.timeout for call in kernel.calls] == [42.0, 42.0, 42.0]
@@ -477,6 +482,46 @@ def test_password_prompt_gets_the_token_without_asking_anyone(harness: Harness) 
     assert answers == [TOKEN]
     assert asked == []
     assert run.snapshot().pending == ()
+
+
+def test_the_token_is_removed_from_outputs_and_errors(harness: Harness) -> None:
+    streamed: list[CellOutput] = []
+
+    def script(call: Call) -> CellResult:
+        output = CellOutput(
+            OutputKind.RESULT,
+            f"key={TOKEN}",
+            data={"text/plain": f"key={TOKEN}", "application/json": {"keys": [TOKEN, 1]}},
+        )
+        assert call.on_output is not None
+        call.on_output(output)
+        return CellResult(
+            call.index,
+            CellStatus.ERROR,
+            outputs=(output,),
+            error_name="ValueError",
+            error_value=f"bad key {TOKEN}",
+        )
+
+    harness.script = script
+    run = harness.make_run(
+        options(cells=(1,)), on_output=lambda _index, output: streamed.append(output)
+    )
+
+    assert finish(run) is RunState.ERROR
+    snapshot = run.snapshot()
+    expected = CellOutput(
+        OutputKind.RESULT,
+        f"key={REDACTED_TOKEN}",
+        data={
+            "text/plain": f"key={REDACTED_TOKEN}",
+            "application/json": {"keys": [REDACTED_TOKEN, 1]},
+        },
+    )
+    assert snapshot.cells[0].outputs == (expected,)
+    assert streamed == [expected]
+    assert snapshot.cells[0].error_value == f"bad key {REDACTED_TOKEN}"
+    assert TOKEN not in (snapshot.error or "")
 
 
 def test_password_prompt_in_terminal_mode_gets_the_token(harness: Harness) -> None:

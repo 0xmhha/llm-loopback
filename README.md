@@ -171,8 +171,9 @@ llm-loopback run lesson.ipynb --backend claude --route openai=codex
 export LLM_LOOPBACK_ROUTES="openai=codex,anthropic=claude,gemini=agy"
 ```
 
-In MCP runs, providers without a route stay in the session. In terminal runs, every
-provider needs a CLI backend.
+In MCP runs, providers without a route stay in the session. The agent can change routes for
+one run, but only to the session or to a backend that you enabled with `mcp --routes` or
+`LLM_LOOPBACK_ROUTES`. In terminal runs, every provider needs a CLI backend.
 
 ### MCP tools
 
@@ -216,8 +217,9 @@ usage is estimated.
 
 - The local endpoint listens on `127.0.0.1` only and accepts only requests that carry a
   random per-run token.
-- The kernel starts without your provider API keys or base URLs, even if they are set in
-  your shell.
+- The kernel starts without your provider API keys or base URLs, agent CLI sign-in tokens,
+  and LangSmith keys and tracing switches, even if they are set in your shell. Other
+  variables, such as a search API key, are passed on.
 - Prompts leave your machine only through the agent CLI you choose, under that CLI's own
   sign-in and terms.
 - Headless CLIs run without a shell, in an empty temporary directory, and without provider

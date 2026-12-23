@@ -7,6 +7,7 @@ Keeping them in one module lets each layer be built and tested on its own.
 from __future__ import annotations
 
 import enum
+import re
 import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -44,6 +45,7 @@ __all__ = [
     "RunOptions",
     "RunSnapshot",
     "RunState",
+    "kernel_env_remove",
     "new_request_id",
     "parse_backend",
     "parse_routes",
@@ -154,6 +156,37 @@ PROVIDER_ENV_VARS: frozenset[str] = frozenset(
 The kernel gets placeholder values from the local endpoint instead, so notebook code never
 sees a real key and never reaches a real provider by accident.
 """
+
+_KERNEL_ONLY_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "LANGCHAIN_TRACING",
+        "LANGCHAIN_TRACING_V2",
+        "LANGSMITH_TRACING",
+        "LANGSMITH_TRACING_V2",
+    }
+)
+"""Names that `_KERNEL_SECRET_NAME` does not match but the kernel must not inherit either.
+
+The tracing switches would make LangChain send every prompt and reply to LangSmith.
+"""
+_KERNEL_SECRET_NAME = re.compile(
+    r"(?:OPENAI|AZURE_OPENAI|ANTHROPIC|CLAUDE_CODE|CODEX|GEMINI|GOOGLE_GEMINI|GOOGLE_GENAI"
+    r"|GOOGLE_VERTEX|VERTEX|VERTEXAI|LANGCHAIN|LANGSMITH)"
+    r"_(?:\w+_)?(?:KEY|TOKEN|SECRET|BASE|URL|ENDPOINT|ENDPOINTS)"
+)
+"""Credentials and endpoints of the providers, the agent CLIs and LangSmith, by name."""
+
+
+def kernel_env_remove(names: Iterable[str]) -> frozenset[str]:
+    """Return the variables that the notebook kernel must not inherit.
+
+    The result has every name in `PROVIDER_ENV_VARS`, the tracing switches, and each of
+    `names` that looks like a credential or endpoint of a provider, an agent CLI or
+    LangSmith. The agent CLIs themselves still get their own sign-in variables.
+    """
+    matched = {name for name in names if _KERNEL_SECRET_NAME.fullmatch(name)}
+    return PROVIDER_ENV_VARS | _KERNEL_ONLY_ENV_VARS | matched
 
 
 def parse_backend(name: str) -> Backend:

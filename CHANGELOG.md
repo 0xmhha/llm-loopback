@@ -36,5 +36,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The `codex` backend runs with its shell, code execution and connectors turned off, drops the
   reply if codex reports a tool call that may have run, ignores the user's `config.toml` and
   its MCP servers, saves no session file, and no longer gets `CODEX_API_KEY`.
+- The notebook kernel no longer inherits agent CLI sign-in tokens, further provider
+  credentials, or LangSmith keys and tracing switches.
+- The `routes` argument of the `run_notebook` tool accepts only the session and backends that
+  the user enabled with `mcp --routes`, and an empty `cells` list is an error.
+- MCP results mark cell outputs and errors as untrusted data.
+- The endpoint token is replaced in cell outputs, chunk sizes are parsed strictly, notebooks
+  over 100 MiB are refused, and message text can no longer pose as a transcript header.
 - `claude` and `agy` no longer expand slash commands or skills from request text, and a
   prompt that starts with `/` is sent to the model instead of being answered by the CLI.

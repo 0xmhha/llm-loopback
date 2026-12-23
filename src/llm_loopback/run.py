@@ -8,6 +8,7 @@ kernel, headless backend) is injectable so the state machine can be tested with 
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections import OrderedDict
@@ -18,13 +19,13 @@ from typing import Final, Protocol
 
 from llm_loopback.backends import Router, SessionQueue, make_headless
 from llm_loopback.contracts import (
-    PROVIDER_ENV_VARS,
     Backend,
     CellOutput,
     CellResult,
     CellStatus,
     InputRequest,
     InputResponder,
+    JSONValue,
     LLMResponder,
     LoopbackError,
     Pending,
@@ -35,6 +36,7 @@ from llm_loopback.contracts import (
     RunOptions,
     RunSnapshot,
     RunState,
+    kernel_env_remove,
     new_request_id,
 )
 from llm_loopback.endpoint import LoopbackServer
@@ -59,6 +61,8 @@ STOP_JOIN_SECONDS: Final = 10.0
 """Longest `stop` waits for the worker thread after the kernel and endpoint are closed."""
 STOP_REASON: Final = "the run was stopped"
 RUN_END_REASON: Final = "the run ended"
+REDACTED_TOKEN: Final = "[llm-loopback token]"  # noqa: S105 - a marker, not a secret
+"""Replaces the endpoint token in cell outputs."""
 _ACTIVE_STATES: Final = frozenset({RunState.RUNNING, RunState.WAITING})
 _NO_INPUT_MESSAGE: Final = (
     "the notebook asked for input but no one can answer: run it from the terminal or "
@@ -399,7 +403,7 @@ class Run:
             python=options.python,
             cwd=options.cwd or notebook.path.parent,
             env_overrides=server.kernel_env(),
-            env_remove=PROVIDER_ENV_VARS,
+            env_remove=kernel_env_remove(os.environ),
             extra_pythonpath=[colab_shim_path()] if options.colab_shim else [],
         )
         with self._cond:
@@ -438,6 +442,10 @@ class Run:
                 return RunState.ERROR, _describe_failure(result)
         return RunState.DONE, None
 
+    def _token(self) -> str:
+        server = self._server
+        return server.token if server is not None else ""
+
     def _build_headless(self, backend: Backend) -> LLMResponder:
         return self._headless_factory(backend, timeout=self._options.headless_timeout)
 
@@ -469,7 +477,7 @@ class Run:
             return None
 
         def relay(output: CellOutput) -> None:
-            self._call_observer(observer, index, output)
+            self._call_observer(observer, index, _redact_output(output, self._token()))
 
         return relay
 
@@ -483,11 +491,40 @@ class Run:
             logger.warning("run observer raised %s", type(exc).__name__)
 
     def _finalize(self, result: CellResult, skipped: tuple[str, ...]) -> CellResult:
-        """Add the skipped lines and, for a cell cancelled by an input failure, its reason."""
+        """Remove the endpoint token and add the skipped lines.
+
+        A cell cancelled by an input failure also gets the reason.
+        """
+        token = self._token()
+        result = replace(
+            result,
+            outputs=tuple(_redact_output(output, token) for output in result.outputs),
+            error_value=_redact(result.error_value, token) if result.error_value else None,
+        )
         reason = self._input_failure
         if result.status is CellStatus.CANCELLED and reason and result.error_name is None:
             result = replace(result, error_name=RelayError.__name__, error_value=reason)
         return replace(result, skipped_lines=skipped) if skipped else result
+
+
+def _redact(text: str, token: str) -> str:
+    return text.replace(token, REDACTED_TOKEN) if token else text
+
+
+def _redact_json(value: JSONValue, token: str) -> JSONValue:
+    if isinstance(value, str):
+        return _redact(value, token)
+    if isinstance(value, list):
+        return [_redact_json(item, token) for item in value]
+    if isinstance(value, dict):
+        return {key: _redact_json(item, token) for key, item in value.items()}
+    return value
+
+
+def _redact_output(output: CellOutput, token: str) -> CellOutput:
+    """Return `output` without the endpoint token, which stands in for every API key."""
+    data = {kind: _redact_json(value, token) for kind, value in output.data.items()}
+    return replace(output, text=_redact(output.text, token), data=data)
 
 
 def _describe_failure(result: CellResult) -> str:

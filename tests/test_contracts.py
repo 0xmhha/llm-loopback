@@ -3,12 +3,14 @@
 import pytest
 
 from llm_loopback.contracts import (
+    PROVIDER_ENV_VARS,
     Backend,
     LLMRequest,
     Message,
     Provider,
     Role,
     RouteSpecError,
+    kernel_env_remove,
     new_request_id,
     parse_backend,
     parse_routes,
@@ -102,3 +104,34 @@ def test_new_request_id_is_unique_hex() -> None:
     ids = {new_request_id() for _ in range(100)}
     assert len(ids) == 100
     assert all(len(value) == 32 and int(value, 16) >= 0 for value in ids)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "ANTHROPIC_FOUNDRY_API_KEY",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CODEX_API_KEY",
+        "GOOGLE_VERTEX_BASE_URL",
+        "LANGCHAIN_API_KEY",
+        "LANGCHAIN_TRACING_V2",
+        "LANGSMITH_ENDPOINT",
+        "LANGSMITH_TRACING",
+        "OPENAI_ADMIN_KEY",
+        "OPENAI_API_KEY",
+    ],
+)
+def test_kernel_env_remove_covers_credentials_and_tracing(name: str) -> None:
+    assert name in kernel_env_remove([name])
+
+
+@pytest.mark.parametrize(
+    "name", ["PATH", "OPENAI_MODEL", "TAVILY_API_KEY", "LANGSMITH_PROJECT", "MY_OPENAI_API_KEY"]
+)
+def test_kernel_env_remove_keeps_other_variables(name: str) -> None:
+    assert name not in kernel_env_remove([name])
+
+
+def test_kernel_env_remove_always_has_the_provider_names() -> None:
+    assert kernel_env_remove([]) >= PROVIDER_ENV_VARS

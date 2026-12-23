@@ -153,14 +153,14 @@ def test_mcp_stop_run_ends_the_in_flight_headless_process(sandbox: Sandbox) -> N
     async def scenario() -> float:
         params = StdioServerParameters(
             command=sys.executable,
-            args=["-m", "llm_loopback", "mcp", "--root", str(FIXTURES)],
+            args=["-m", "llm_loopback", "mcp", "--root", str(FIXTURES), "--routes", ALL_CLAUDE],
             env=sandbox.env(),
         )
         async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
             await session.initialize()
             started: Any = await session.call_tool(
                 "run_notebook",
-                {"path": "openai_call.ipynb", "routes": ALL_CLAUDE, "wait_seconds": 1},
+                {"path": "openai_call.ipynb", "wait_seconds": 1},
             )
             assert not started.is_error, started.content
             run_id = started.structured_content["run_id"]

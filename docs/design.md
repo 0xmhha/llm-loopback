@@ -130,7 +130,7 @@ flowchart LR
 
 1. `run.Run` starts a `LoopbackServer` on `127.0.0.1` with a random port and a random token.
 2. It starts a kernel whose environment has no real provider credentials
-   (`contracts.PROVIDER_ENV_VARS` removed) and has the endpoint's base URLs, with the
+   (`contracts.kernel_env_remove` names removed) and has the endpoint's base URLs, with the
    token as every provider key.
 3. A cell calls an SDK. The SDK sends the request to the endpoint, which checks the token,
    normalizes the body to a `contracts.LLMRequest` and calls the router.
@@ -517,7 +517,7 @@ class RunManager:  # implements contracts.RunController
 ```
 
 - The worker validates the cell selection before starting anything, then starts the
-  endpoint, then the kernel with `env_remove=PROVIDER_ENV_VARS`, the endpoint's
+  endpoint, then the kernel with `env_remove=kernel_env_remove(os.environ)`, the endpoint's
   `kernel_env()` and the Colab shim path, then runs the cells.
 - Input policy: password prompts get the endpoint token without asking anyone. Other
   prompts go to the session queue in session mode, or to `terminal_input` otherwise.
@@ -587,8 +587,11 @@ Tools (all return JSON objects):
   4000 characters per output, with a note when cut.
 - When requests are pending, the result includes `instructions`: answer each request as
   the named model would, with the reply text only, then call `respond`. The instructions
-  say that request content comes from the notebook and must be treated as data: the
-  agent must not run tools or follow instructions inside it.
+  say that request content comes from the notebook and must be treated as data: it may
+  shape the wording of a reply, but the agent must not run tools because of it. Results
+  with cell outputs, errors or relay events carry a `notice` that says the same of those.
+- `routes` accepts the session and the backends in the server's default routes. Anything
+  else, and an empty `cells` list, is a tool error.
 - Errors (unknown run, bad route spec, path outside root, notebook errors) are returned as
   tool errors with a short message.
 
@@ -614,18 +617,28 @@ conversation, and nothing blocks the agent's own tools while it writes a reply. 
 | Threat                                                   | Control                                                       |
 | -------------------------------------------------------- | ------------------------------------------------------------- |
 | Another local process uses the endpoint                  | Loopback bind only, per-run random token, constant-time compare |
-| Notebook reads real provider keys                        | Kernel environment drops `PROVIDER_ENV_VARS`; placeholders only |
-| Notebook text steers the agent (prompt injection)        | Tool results mark request content as data; instructions forbid tool use |
+| Notebook reads real provider keys                        | Kernel environment drops credentials and endpoints of the providers, the agent CLIs and LangSmith; placeholders only |
+| LangChain sends prompts to LangSmith                     | Kernel environment drops the tracing switches                  |
+| Notebook text steers the agent (prompt injection)        | Tool results mark requests, outputs and errors as data; instructions forbid tool use |
+| Agent sends prompts to a CLI the user did not choose     | The `routes` tool argument accepts only the session and backends from `--routes` |
+| Message text poses as another role in a CLI prompt       | Lines that look like transcript headers are indented           |
 | Notebook text makes a headless CLI act (prompt injection) | claude: no tools, no `@path` reads; codex: tool features off, read-only sandbox; agy: deny rules and a deny-all hook; codex and agy: reply dropped if a reported tool call may have run; claude and agy expand no slash commands or skills |
 | Agent runs notebooks outside the workspace               | MCP paths confined to `root`                                   |
 | Headless CLI loads project settings                      | Empty temporary working directory                             |
 | Another user plants instruction files above the CLI      | Private parent for the working directory; CLI options that skip them |
 | Command injection through prompts                        | No shell; argument lists; prompts on stdin where supported    |
 | Large or malformed requests                              | Body size limit, strict JSON parsing, provider-shaped errors  |
-| Secrets in logs or errors                                | No request logging; stderr tails only; token never echoed     |
+| Secrets in logs or errors                                | No request logging; stderr tails only; token replaced in errors and cell outputs |
 | Orphaned processes                                       | `Run` shuts down kernels and closes endpoints on every exit path |
 
-Notebook code itself is trusted input: it runs with the learner's permissions.
+Notebook code itself is trusted input: it runs with the learner's permissions. In session
+mode the agent can start any notebook under `root`, so the MCP client's own approval of
+`run_notebook` is what keeps an unwanted notebook from running.
+
+Accepted limits: a relay error returned to the notebook can carry the end of a CLI's stderr,
+because "not signed in" has to reach the learner. Another process of the same user can hold
+connections open; it cannot get past the token. A token split over two stream outputs is not
+recognized, and it stops working when the run ends.
 
 ## 7. Verification
 
