@@ -33,6 +33,9 @@ FAKE_CLI = f"""#!{sys.executable}
 import json, sys
 from pathlib import Path
 
+if sys.argv[1:] == ["--version"]:
+    print("1.6.2")
+    sys.exit(0)
 found = []
 for directory in (Path.cwd(), *Path.cwd().parents):
     for name in ("CLAUDE.md", "AGENTS.md"):

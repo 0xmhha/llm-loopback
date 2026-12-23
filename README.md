@@ -67,8 +67,9 @@ flowchart LR
 | Codex CLI   | `~/.codex/config.toml`   | `codex exec` |
 | Antigravity | `agy mcp add`            | `agy --print` |
 
-Codex CLI headless mode follows Codex's documented flags but has not been tested against a
-real install yet.
+Codex CLI headless mode has been tested with codex-cli 0.180.0-alpha.5 against a fake local
+API, not yet with a signed-in account. It ignores your `~/.codex/config.toml`, so a model set
+there does not apply.
 
 ## Requirements
 
@@ -221,13 +222,17 @@ usage is estimated.
   sign-in and terms.
 - Headless CLIs run without a shell, in an empty temporary directory, and without provider
   credentials in their environment. Request text is treated as untrusted:
-  - Claude Code runs with its tools, slash commands and skills disabled.
-  - Antigravity runs with slash commands and skills disabled, deny rules for commands,
-    file access, URL reads, downloads and MCP tools, and a hook that refuses every other
+  - Claude Code runs with its tools, slash commands and skills disabled, and does not read
+    files that a prompt names with `@path`.
+  - Antigravity (1.5.27 or later) runs with slash commands and skills disabled, deny rules
+    for commands, file access, URLs and MCP tools, and a hook that refuses every other
     tool. It still saves each call in its own conversation store.
-  - Codex runs in a read-only sandbox.
+  - Codex runs in a read-only sandbox with its shell, code execution, web search,
+    connectors and MCP servers turned off, and saves no session file.
   - A prompt that starts with `/` reaches the model as text, not as a CLI command.
-- llm-loopback writes nothing to disk except the notebook you ask for with `--output`.
+- llm-loopback keeps nothing on disk except the notebook you ask for with `--output`. While
+  it runs, private temporary files hold the kernel's connection details and, for some CLIs,
+  the system prompt or the reply; they are removed afterwards.
 - In session mode, request content is presented to the agent as untrusted data. A
   notebook can still try to steer the agent, so run only notebooks you trust.
 

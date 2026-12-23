@@ -82,12 +82,56 @@ def agy_prompt(stdin_text: object) -> str:
     return prompt
 
 
+CLAUDE_ARGV = [
+    "-p",
+    "--output-format",
+    "json",
+    "--no-session-persistence",
+    "--tools",
+    "",
+    "--strict-mcp-config",
+    "--safe-mode",
+    "--disable-slash-commands",
+    "--settings",
+    json.dumps({"permissions": {"deny": ["Read"]}}),
+]
+CODEX_SETTINGS = [
+    "project_doc_max_bytes=0",
+    'approval_policy="never"',
+    'web_search="disabled"',
+    "agents.enabled=false",
+    "skills.include_instructions=false",
+    "skills.bundled.enabled=false",
+    "features.shell_tool=false",
+    "features.unified_exec=false",
+    "features.code_mode_host=false",
+    "features.view_image=false",
+    "features.image_generation=false",
+    "features.apps=false",
+    "features.plugins=false",
+    "features.hooks=false",
+    "features.goals=false",
+]
+CODEX_ARGV = [
+    "exec",
+    "--skip-git-repo-check",
+    "--sandbox",
+    "read-only",
+    "--color",
+    "never",
+    "--ignore-user-config",
+    "--ignore-rules",
+    "--ephemeral",
+    *(part for setting in CODEX_SETTINGS for part in ("--config", setting)),
+    "--output-last-message",
+]
 AGY_DENY_RULES = [
     "command(*)",
     "read_file(*)",
     "write_file(*)",
     "read_url(*)",
     "download_url(*)",
+    "execute_url(*)",
     "mcp(*)",
 ]
 AGY_ARGV = [
@@ -113,7 +157,10 @@ class RecordingRunner:
         result: CommandResult | None = None,
         reply_file_text: str | None = None,
         raises: BaseException | None = None,
+        version: str = "1.6.2\n",
     ) -> None:
+        self.version = version
+        self.version_calls = 0
         self.result = result if result is not None else CommandResult(0, "", "")
         self.reply_file_text = reply_file_text
         self.raises = raises
@@ -134,6 +181,9 @@ class RecordingRunner:
         cancel: threading.Event | None = None,
     ) -> CommandResult:
         self.cancel = cancel
+        if list(argv[1:]) == ["--version"]:
+            self.version_calls += 1
+            return CommandResult(0, self.version, "")
         self.calls.append(
             {
                 "argv": list(argv),
@@ -315,19 +365,7 @@ def test_claude_invocation(monkeypatch: pytest.MonkeyPatch) -> None:
     call = runner.call
     argv = call["argv"]
     assert isinstance(argv, list)
-    assert argv[:10] == [
-        "/fake/bin/claude",
-        "-p",
-        "--output-format",
-        "json",
-        "--no-session-persistence",
-        "--tools",
-        "",
-        "--strict-mcp-config",
-        "--safe-mode",
-        "--disable-slash-commands",
-    ]
-    assert "--model" not in argv
+    assert argv[:-1] == ["/fake/bin/claude", *CLAUDE_ARGV, "--system-prompt-file"]
     assert "gpt-4o" not in argv
     assert call["stdin_text"] == "Say hi"
     assert call["timeout"] == 12.5
@@ -355,6 +393,26 @@ def test_claude_model_override_is_forwarded() -> None:
     assert argv[-2:] == ["--model", "sonnet"]
 
 
+def test_claude_does_not_read_files_named_in_the_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CLAUDE_CODE_DISABLE_ATTACHMENTS", "0")
+    runner = RecordingRunner(result=CommandResult(0, CLAUDE_OK, ""))
+    make_headless(Backend.CLAUDE, runner=runner, which=found)(make_request(user("@/etc/hosts")))
+    env = runner.call["env"]
+    assert isinstance(env, dict)
+    assert env["CLAUDE_CODE_DISABLE_ATTACHMENTS"] == "1"
+    assert runner.call["stdin_text"] == "@/etc/hosts"
+
+
+@pytest.mark.parametrize("backend", [Backend.CODEX, Backend.AGY])
+def test_other_backends_get_no_extra_environment(
+    backend: Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CLAUDE_CODE_DISABLE_ATTACHMENTS", raising=False)
+    runner = RecordingRunner(result=CommandResult(0, agy_output("ok"), ""), reply_file_text="ok")
+    make_headless(backend, runner=runner, which=found)(make_request())
+    assert "CLAUDE_CODE_DISABLE_ATTACHMENTS" not in runner.call["env"]  # type: ignore[operator]
+
+
 def test_codex_invocation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "x")
     runner = RecordingRunner(reply_file_text=" codex says hi\n")
@@ -366,19 +424,8 @@ def test_codex_invocation(monkeypatch: pytest.MonkeyPatch) -> None:
     call = runner.call
     argv = call["argv"]
     assert isinstance(argv, list)
-    assert argv[:2] == ["/fake/bin/codex", "exec"]
-    assert argv[2:10] == [
-        "--skip-git-repo-check",
-        "--sandbox",
-        "read-only",
-        "--color",
-        "never",
-        "--config",
-        "project_doc_max_bytes=0",
-        "--output-last-message",
-    ]
+    assert argv[:-2] == ["/fake/bin/codex", *CODEX_ARGV]
     assert argv[-1] == "-"
-    assert "--model" not in argv
     stdin_text = call["stdin_text"]
     assert isinstance(stdin_text, str)
     assert "Be brief." in stdin_text
@@ -408,6 +455,42 @@ def test_agy_invocation() -> None:
     prompt = agy_prompt(call["stdin_text"])
     assert "Be brief." in prompt
     assert prompt.endswith("Say hi")
+
+
+@pytest.mark.parametrize("version", ["1.5.27\n", "agy version 1.5.28 (abc)\n", "2.0.0"])
+def test_agy_with_a_new_enough_version_is_asked_once(version: str) -> None:
+    runner = RecordingRunner(result=CommandResult(0, agy_output("ok"), ""), version=version)
+    responder = make_headless(Backend.AGY, runner=runner, which=found)
+    assert [responder(make_request()), responder(make_request())] == ["ok", "ok"]
+    assert runner.version_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("version", "message"),
+    [
+        ("1.5.26\n", r"agy CLI 1\.5\.26 is too old .* 1\.5\.27 or later"),
+        ("0.9.99", "too old"),
+        ("1.6", "did not report a version"),
+        ("", "did not report a version"),
+    ],
+)
+def test_agy_with_an_old_or_unknown_version_never_sees_the_prompt(
+    version: str, message: str
+) -> None:
+    runner = RecordingRunner(result=CommandResult(0, agy_output("ok"), ""), version=version)
+    responder = make_headless(Backend.AGY, runner=runner, which=found)
+    for _ in range(2):
+        with pytest.raises(RelayError, match=message):
+            responder(make_request())
+    assert runner.calls == []
+    assert runner.version_calls == 2
+
+
+@pytest.mark.parametrize("backend", [Backend.CLAUDE, Backend.CODEX])
+def test_other_backends_are_not_asked_for_a_version(backend: Backend) -> None:
+    runner = RecordingRunner(result=CommandResult(0, CLAUDE_OK, ""), reply_file_text="ok")
+    make_headless(backend, runner=runner, which=found)(make_request())
+    assert runner.version_calls == 0
 
 
 def test_agy_model_is_added_to_argv() -> None:
@@ -760,6 +843,9 @@ FAKE_CLI = """\
 import json, os, sys
 from pathlib import Path
 
+if sys.argv[1:] == ["--version"]:
+    print("1.6.2")
+    sys.exit(0)
 name = Path(sys.argv[0]).name
 record_path = os.environ["FAKE_CLI_RECORD"]
 argv = sys.argv[1:]
@@ -863,23 +949,13 @@ def test_real_runner_with_fake_cli(backend: Backend, fake_clis: Path, tmp_path: 
     assert cwd.resolve() != Path.cwd().resolve()
     argv = record["argv"]
     if backend is Backend.CLAUDE:
-        assert argv[:9] == [
-            "-p",
-            "--output-format",
-            "json",
-            "--no-session-persistence",
-            "--tools",
-            "",
-            "--strict-mcp-config",
-            "--safe-mode",
-            "--disable-slash-commands",
-        ]
+        assert argv[: len(CLAUDE_ARGV)] == CLAUDE_ARGV
         assert record["stdin"] == "Say hi"
         assert record["system_text"] == "Be brief."
         if sys.platform != "win32":
             assert record["system_mode"] == 0o600
     elif backend is Backend.CODEX:
-        assert argv[0] == "exec"
+        assert argv[: len(CODEX_ARGV)] == CODEX_ARGV
         assert argv[-1] == "-"
         assert "Be brief." in record["stdin"]
         assert record["stdin"].endswith("Say hi")

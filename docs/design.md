@@ -349,10 +349,9 @@ CLI invocation rules:
   to a temporary file with mode 0600 when the CLI accepts one, otherwise into the prompt.
 - Run in a new empty directory, removed after the call, so the CLI has no project files or
   project settings to pick up. The only file put there is agy's hook (below).
-- Request text is untrusted. A CLI must not be able to act on it: no tools, no slash
-  commands and no skills. A prompt that starts with `/` gets a leading newline, because
-  `claude -p` answers built-in commands such as `/help` itself even with slash commands
-  disabled.
+- Request text is untrusted. A CLI must not be able to act on it or add local files to it.
+  A prompt that starts with `/` gets a leading newline, because `claude -p` answers built-in
+  commands such as `/help` itself even with slash commands disabled.
 - CLIs also read instruction files from the directories above their working directory. On
   Linux and macOS the directory is therefore created only under a parent that the current
   user owns, where neither it nor any directory above it is writable by group or others
@@ -364,16 +363,30 @@ CLI invocation rules:
   any directory below it. Windows uses the system temp directory, which is per-user. ACLs
   are not inspected.
 - **claude:** `claude -p --output-format json --no-session-persistence --tools ""
-  --strict-mcp-config --safe-mode --disable-slash-commands` plus `--system-prompt-file` and
-  `--model` when given;
-  the prompt is read from stdin; `CLAUDECODE` is removed from the environment so the CLI
-  does not refuse to run nested. `--safe-mode` turns off `CLAUDE.md` files, hooks, plugins
-  and other customizations, and needs a Claude Code version that has the option. The reply
-  is the `result` field.
+  --strict-mcp-config --safe-mode --disable-slash-commands --settings <deny Read>` plus
+  `--system-prompt-file` and `--model` when given; the prompt is read from stdin;
+  `CLAUDECODE` is removed from the environment so the CLI does not refuse to run nested.
+  `--safe-mode` turns off `CLAUDE.md` files, hooks, plugins and other customizations, and
+  needs a Claude Code version that has the option. The reply is the `result` field.
+- `claude` reads a file named as `@path` in the prompt itself, even with no tools.
+  `CLAUDE_CODE_DISABLE_ATTACHMENTS=1` and the `Read` deny rule each stop that; both are set.
+  Checked with Claude Code 2.1.357.
 - **codex:** `codex exec --skip-git-repo-check --sandbox read-only --color never
-  --config project_doc_max_bytes=0 --output-last-message <file> -`; the prompt is read from
-  stdin. The config value stops project `AGENTS.md` files from loading; the user's own file
-  in the Codex home directory is not affected by it. The reply is the file content.
+  --ignore-user-config --ignore-rules --ephemeral --config <setting>...
+  --output-last-message <file> -`; the prompt is read from stdin. The reply is the file
+  content.
+  - The read-only sandbox blocks writes but not reads, so the settings also turn off the
+    shell, code execution, image viewing, web search, connectors, plugins, hooks and
+    subagents (`_CODEX_CONFIG` in the module).
+  - `--ignore-user-config` keeps MCP servers from the user's `config.toml` out. The model and
+    other choices in that file do not apply either; sign-in still works from the Codex home
+    directory. `--ephemeral` saves no session file.
+  - `project_doc_max_bytes=0` stops project `AGENTS.md` files from loading; the user's own
+    file in the Codex home directory still loads. The text of a skill the user installed is
+    still added when the prompt names it as `$skill`.
+  - Codex refuses to start on a setting it does not know, so an incompatible version raises
+    `RelayError` instead of running with tools on. Checked with codex-cli 0.180.0-alpha.5
+    against a fake local API, not with a signed-in account.
 - **agy:** `agy --print= --input-format stream-json --output-format stream-json
   --sandbox --disable-slash-commands --settings <deny rules>` plus `--model` when given. The
   empty `--print=` value selects print mode. The
@@ -384,15 +397,19 @@ CLI invocation rules:
   lists no option that skips instruction files, so only the choice of working directory
   protects it.
 - agy has no option that turns its tools off, and `--sandbox` only restricts its terminal.
-  Two layers stand in for it, both checked with agy 1.6.2:
-  - `--settings` adds deny rules for every rule kind: `command(*)`, `read_file(*)`,
-    `write_file(*)`, `read_url(*)`, `download_url(*)` and `mcp(*)`. A bare `*` rule is
+  Two layers stand in for it. File reads and writes, commands and skills were checked with
+  agy 1.6.2 and 1.6.3; the browser, scheduling and web search tools were not tried one by one.
+  - `--settings` adds deny rules for `command(*)`, `read_file(*)`, `write_file(*)`,
+    `read_url(*)`, `download_url(*)`, `execute_url(*)` and `mcp(*)`. A bare `*` rule is
     dropped without a warning, so each kind is listed.
   - `.agents/hooks.json` in the working directory holds a `PreToolUse` hook that matches
     every tool and prints a deny decision. It covers the tools that no rule kind names,
     such as the browser, scheduling and web search tools. The hook command is a constant
-    that agy runs with `sh -c`, or `cmd /c` on Windows (not checked on Windows). The
-    directory is 0700 and the file 0600.
+    that agy runs with `sh -c`, or `cmd /c` on Windows (not checked on Windows). agy lets a
+    call through when its hook fails or times out, so for those tools the hook is a single
+    layer. The directory is 0700 and the file 0600.
+  - Versions before 1.5.27 ignore the hook's decision for some tools. The first call asks
+    `agy --version` and raises `RelayError` for an older or unknown version.
 - agy saves every call as a conversation in its own store (files with mode 0600 under
   `~/.gemini`). Its help lists no option to stop that.
 - A missing executable, non-zero exit, timeout or empty reply raises `RelayError`. Its
@@ -587,7 +604,7 @@ conversation, and nothing blocks the agent's own tools while it writes a reply. 
 | Another local process uses the endpoint                  | Loopback bind only, per-run random token, constant-time compare |
 | Notebook reads real provider keys                        | Kernel environment drops `PROVIDER_ENV_VARS`; placeholders only |
 | Notebook text steers the agent (prompt injection)        | Tool results mark request content as data; instructions forbid tool use |
-| Notebook text makes a headless CLI act (prompt injection) | claude: no tools; agy: deny rules and a deny-all hook; codex: read-only sandbox; claude and agy expand no slash commands or skills |
+| Notebook text makes a headless CLI act (prompt injection) | claude: no tools, no `@path` reads; codex: tool features off, read-only sandbox; agy: deny rules and a deny-all hook; claude and agy expand no slash commands or skills |
 | Agent runs notebooks outside the workspace               | MCP paths confined to `root`                                   |
 | Headless CLI loads project settings                      | Empty temporary working directory                             |
 | Another user plants instruction files above the CLI      | Private parent for the working directory; CLI options that skip them |

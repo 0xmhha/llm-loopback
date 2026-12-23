@@ -5,10 +5,12 @@ the current user can reach from above, without a shell, using the CLI's own sign
 API keys are removed from the environment so a CLI never falls back to a key, and so `claude`
 does not refuse to run because it was started from inside another Claude Code session.
 
-Request text is untrusted, so the CLIs run without the means to act on it: `claude` gets no
-tools, `agy` gets deny rules and a hook that refuses every tool call, and neither expands
-slash commands or skills. A prompt that starts with `/` gets a leading newline so that no
-CLI reads it as a command.
+Request text is untrusted, so the CLIs run without the means to act on it. `claude` gets no
+tools and does not read files named with `@path`; `codex` gets settings that turn its shell,
+code execution, connectors and MCP servers off, next to its read-only sandbox; `agy` gets
+deny rules and a hook that refuses every tool call. `claude` and `agy` expand no slash
+commands or skills. A prompt that starts with `/` gets a leading newline so that no CLI reads
+it as a command.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -75,12 +78,47 @@ _SLASH_COMMAND_PREFIX = "/"
 _SLASH_COMMAND_ESCAPE = "\n"
 """Put before a prompt that starts with `/`; the CLIs then pass the text to the model."""
 
+_CLAUDE_ENV: tuple[tuple[str, str], ...] = (("CLAUDE_CODE_DISABLE_ATTACHMENTS", "1"),)
+"""Stops `claude` from reading a file that request text names with `@path`.
+
+`--tools ""` does not cover this: the CLI reads the file itself and adds it to the prompt.
+"""
+_CLAUDE_SETTINGS = json.dumps({"permissions": {"deny": ["Read"]}})
+"""Refuses the same `@path` reads a second way, in case the variable is ever dropped."""
+
+_CODEX_CONFIG: tuple[str, ...] = (
+    # Load no project AGENTS.md files.
+    "project_doc_max_bytes=0",
+    # Refuse what the read-only sandbox blocks instead of asking for approval.
+    'approval_policy="never"',
+    'web_search="disabled"',
+    "agents.enabled=false",
+    "skills.include_instructions=false",
+    "skills.bundled.enabled=false",
+    "features.shell_tool=false",
+    "features.unified_exec=false",
+    "features.code_mode_host=false",
+    "features.view_image=false",
+    "features.image_generation=false",
+    "features.apps=false",
+    "features.plugins=false",
+    "features.hooks=false",
+    "features.goals=false",
+)
+"""Codex settings that leave the model no tool to act with.
+
+The read-only sandbox alone still lets a shell command read any file the user can read. Codex
+refuses to start when it does not know one of these settings, so a version that renames one
+fails instead of running with the tool on.
+"""
+
 _AGY_DENY_RULES: tuple[str, ...] = (
     "command(*)",
     "read_file(*)",
     "write_file(*)",
     "read_url(*)",
     "download_url(*)",
+    "execute_url(*)",
     "mcp(*)",
 )
 """agy permission rules that refuse every target of each rule kind.
@@ -88,6 +126,10 @@ _AGY_DENY_RULES: tuple[str, ...] = (
 agy drops a bare `*` rule without a warning, so each kind is listed on its own.
 """
 _AGY_SETTINGS = json.dumps({"permissions": {"deny": list(_AGY_DENY_RULES)}})
+
+_AGY_MIN_VERSION = (1, 5, 27)
+"""First agy version that honors a hook's deny for tools that no permission rule covers."""
+_VERSION_PATTERN = re.compile(r"(?<![\d.])(\d+)\.(\d+)\.(\d+)")
 
 _AGY_HOOKS_FILE = ".agents/hooks.json"
 """Where agy looks for workspace hooks, relative to its working directory."""
@@ -102,14 +144,16 @@ def _agy_hooks_json(platform: str = sys.platform) -> str:
 
     A hook that matches every tool also covers the tools that no permission rule names,
     such as the browser, scheduling and web search tools. agy runs the command with `sh -c`,
-    or `cmd /c` on Windows; it is a constant, and no request text reaches it.
+    or `cmd /c` on Windows; it is a constant, and no request text reaches it. agy lets the
+    call through when a hook fails, so the command does nothing that is likely to fail.
     """
     if platform == "win32":
         # cmd's echo prints the rest of the line unchanged; the decision has no character
         # that cmd would interpret. Not checked on Windows.
         command = f"echo {_AGY_DENY_DECISION}"
     else:
-        command = f"printf '%s' {shlex.quote(_AGY_DENY_DECISION)}"
+        # Read the hook input first, so that agy never writes to a closed pipe.
+        command = f"cat >/dev/null; printf '%s' {shlex.quote(_AGY_DENY_DECISION)}"
     hook = {"type": "command", "command": command, "timeout": 10}
     return json.dumps(
         {"llm-loopback-no-tools": {"PreToolUse": [{"matcher": "*", "hooks": [hook]}]}}
@@ -395,6 +439,8 @@ class _Invocation:
     reply_file: Path | None = None
     workspace_files: tuple[tuple[str, str], ...] = ()
     """Relative paths and contents to create in the working directory before the run."""
+    env: tuple[tuple[str, str], ...] = ()
+    """Variables to set for the CLI process on top of the inherited ones."""
 
 
 def _write_private_file(path: Path, text: str) -> None:
@@ -451,6 +497,8 @@ def _claude_invocation(
         "--safe-mode",
         # Built-in commands such as /help still answer for the model; see _escape_slash.
         "--disable-slash-commands",
+        "--settings",
+        _CLAUDE_SETTINGS,
     ]
     if system is not None:
         system_file = scratch / "system-prompt.txt"
@@ -458,7 +506,7 @@ def _claude_invocation(
         argv += ["--system-prompt-file", str(system_file)]
     if model:
         argv += ["--model", model]
-    return _Invocation(tuple(argv), stdin_text=prompt)
+    return _Invocation(tuple(argv), stdin_text=prompt, env=_CLAUDE_ENV)
 
 
 def _codex_invocation(
@@ -473,12 +521,15 @@ def _codex_invocation(
         "read-only",
         "--color",
         "never",
-        # Load no project AGENTS.md files.
-        "--config",
-        "project_doc_max_bytes=0",
-        "--output-last-message",
-        str(reply_file),
+        # The user's config.toml may add MCP servers and hooks; sign-in does not need it.
+        "--ignore-user-config",
+        "--ignore-rules",
+        # Save no session file with the prompt and reply.
+        "--ephemeral",
     ]
+    for setting in _CODEX_CONFIG:
+        argv += ["--config", setting]
+    argv += ["--output-last-message", str(reply_file)]
     if model:
         argv += ["--model", model]
     argv.append("-")
@@ -599,10 +650,14 @@ _PARSERS: Mapping[Backend, _ReplyParser] = {
 }
 
 
-def _child_environment() -> dict[str, str]:
-    """Return this process's environment without provider keys and the parent-session flag."""
+def _child_environment(extra: Sequence[tuple[str, str]] = ()) -> dict[str, str]:
+    """Return this process's environment without provider keys and the parent-session flag.
+
+    `extra` variables are added last, so they win over inherited ones.
+    """
     blocked = PROVIDER_ENV_VARS | {_PARENT_SESSION_ENV}
-    return {name: value for name, value in os.environ.items() if name not in blocked}
+    kept = {name: value for name, value in os.environ.items() if name not in blocked}
+    return kept | dict(extra)
 
 
 class _HeadlessResponder:
@@ -626,6 +681,7 @@ class _HeadlessResponder:
         self._which = which
         self._model = model
         self._cancel = threading.Event()
+        self._version_ok = backend is not Backend.AGY
 
     def close(self) -> None:
         """Stop in-flight CLI processes and refuse new calls. Safe to call repeatedly."""
@@ -660,11 +716,27 @@ class _HeadlessResponder:
                     f"could not prepare the {self._name} CLI run: "
                     f"{exc.strerror or type(exc).__name__}"
                 ) from exc
+            if not self._version_ok:
+                self._require_agy_version(executable, work_dir)
             result = self._run(invocation, work_dir)
             return self._parse(result, invocation.reply_file)
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
             shutil.rmtree(scratch_dir, ignore_errors=True)
+
+    def _require_agy_version(self, executable: str, work_dir: Path) -> None:
+        """Refuse an agy that is too old to honor the deny-all hook, or of unknown version."""
+        result = self._run(_Invocation((executable, "--version"), stdin_text=None), work_dir)
+        match = _VERSION_PATTERN.search(result.stdout)
+        if match is None:
+            raise RelayError(f"{self._name} CLI did not report a version")
+        if tuple(int(part) for part in match.groups()) < _AGY_MIN_VERSION:
+            needed = ".".join(str(part) for part in _AGY_MIN_VERSION)
+            raise RelayError(
+                f"{self._name} CLI {match.group()} is too old to run without tools; "
+                f"update it to {needed} or later"
+            )
+        self._version_ok = True
 
     def _run(self, invocation: _Invocation, work_dir: Path) -> CommandResult:
         try:
@@ -672,7 +744,7 @@ class _HeadlessResponder:
                 invocation.argv,
                 stdin_text=invocation.stdin_text,
                 cwd=work_dir,
-                env=_child_environment(),
+                env=_child_environment(invocation.env),
                 timeout=self._timeout,
                 cancel=self._cancel,
             )
