@@ -627,10 +627,24 @@ def test_agy_reply_is_kept_only_when_the_tool_call_was_denied(
         assert responder(make_request()) == "ok"
 
 
-def test_one_denied_agy_call_does_not_excuse_another() -> None:
+@pytest.mark.parametrize(
+    ("ran", "denied"),
+    [
+        ({"step_index": 2, "state": "DONE"}, {"step_index": 4}),
+        ({"step_index": 2, "state": "DONE"}, {"step_index": 2}),
+        (
+            {"step_index": 2, "state": "ACTIVE", "conversation_id": "a"},
+            {"step_index": 2, "conversation_id": "b"},
+        ),
+    ],
+    ids=["other-step", "same-step", "other-conversation"],
+)
+def test_one_denied_agy_call_does_not_excuse_another(
+    ran: dict[str, JSONValue], denied: dict[str, JSONValue]
+) -> None:
     steps: list[dict[str, JSONValue]] = [
-        {"step_index": 2, "state": "DONE", "tool_name": "read_file"},
-        {"step_index": 4, "state": "ERROR", "tool_info": {"error": {"message": HOOK_DENIAL}}},
+        {"tool_name": "read_file", **ran},
+        {"state": "ERROR", "tool_info": {"error": {"message": HOOK_DENIAL}}, **denied},
     ]
     stdout = "".join(
         json.dumps({"event": "step_update", "step_update": {"step_type": "tool", **step}}) + "\n"

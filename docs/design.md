@@ -378,8 +378,9 @@ CLI invocation rules:
   content.
   - The read-only sandbox blocks writes but not reads, so the settings also turn off the
     shell, code execution, image viewing, web search, connectors, plugins, hooks and
-    subagents (`_CODEX_CONFIG` in the module). The model still sees a few tools, such as
-    asking the user or code execution that fails when called; none of them worked in tests.
+    subagents (`_CODEX_CONFIG` in the module). The model still sees a few tools: code
+    execution, which fails when called, and messages to the user, which the backend
+    ignores.
   - Codex refuses to start on a setting it does not know, but silently ignores one it has
     retired. The backend therefore also reads the `--json` events and raises `RelayError`
     when an item is anything but text, reasoning, a plan, a warning or a message to the

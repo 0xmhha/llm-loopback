@@ -75,6 +75,7 @@ _EXECUTABLES: Mapping[Backend, str] = {
 _AGY_SUCCESS_STATUS = "SUCCESS"
 _AGY_TOOL_STEP = "tool"
 _AGY_STEP_ERROR = "ERROR"
+_AGY_STEP_DONE = "DONE"
 _AGY_DENIAL_PREFIXES = ("tool call denied by pre-tool hook", "permission check failed for ")
 """Start of the error of a tool call that the hook or a deny rule stopped.
 
@@ -686,14 +687,21 @@ def _find_agy_result(events: Iterable[Mapping[str, JSONValue]]) -> dict[str, JSO
 
 def _refuse_agy_tool_use(events: Iterable[Mapping[str, JSONValue]]) -> None:
     """Raise ValueError unless every tool call ended with a denial."""
-    last_updates: dict[str, dict[str, JSONValue]] = {}
+    open_steps: dict[tuple[str, str], JSONValue] = {}
     for event in events:
         step = event.get("step_update")
-        if isinstance(step, dict) and step.get("step_type") == _AGY_TOOL_STEP:
-            last_updates[str(step.get("step_index"))] = step
-    for step in last_updates.values():
-        if not _agy_step_was_denied(step):
-            raise ValueError(f"{_TOOL_CALLED_MESSAGE}: {step.get('tool_name')}")
+        if not isinstance(step, dict) or step.get("step_type") != _AGY_TOOL_STEP:
+            continue
+        name = step.get("tool_name")
+        if step.get("state") == _AGY_STEP_DONE:
+            raise ValueError(f"{_TOOL_CALLED_MESSAGE}: {name}")
+        key = (str(step.get("conversation_id")), str(step.get("step_index")))
+        if _agy_step_was_denied(step):
+            open_steps.pop(key, None)
+        else:
+            open_steps[key] = name
+    if open_steps:
+        raise ValueError(f"{_TOOL_CALLED_MESSAGE}: {next(iter(open_steps.values()))}")
 
 
 def _agy_step_was_denied(step: Mapping[str, JSONValue]) -> bool:
