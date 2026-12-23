@@ -88,7 +88,7 @@ verification checks.
 | F2  | Kernel execution of unmodified notebooks with output capture            | UC-1, UC-3, UC-7 |
 | F3  | Per-provider routing to the session or a headless CLI                   | UC-1, UC-2, UC-3 |
 | F4  | Session queue that pauses a call until the agent answers                | UC-1, UC-4      |
-| F5  | Headless CLI backends: `claude -p`, `codex exec`, `agy -p`              | UC-2, UC-3      |
+| F5  | Headless CLI backends: `claude -p`, `codex exec`, `agy --print`         | UC-2, UC-3      |
 | F6  | `input()` relay and placeholder answers for `getpass()`                 | UC-4            |
 | F7  | Colab compatibility: install skipping and a `google.colab` shim         | UC-5            |
 | F8  | MCP server with inspect, run, respond, status and stop tools            | UC-1, UC-6, UC-8 |
@@ -119,7 +119,7 @@ flowchart LR
     EP -- "LLMRequest" --> RT
     RT -- "session" --> SQ
     RT -- "claude / codex / agy" --> HL
-    HL -- "subprocess" --> EXT["claude -p / codex exec / agy -p"]
+    HL -- "subprocess" --> EXT["claude -p / codex exec / agy --print"]
     RUN -- "execute, input()" --> kernel
     MCP --> RUN
     CLI --> RUN
@@ -348,7 +348,11 @@ CLI invocation rules:
 - Never use a shell. Pass the prompt on stdin when the CLI supports it; system prompts go
   to a temporary file with mode 0600 when the CLI accepts one, otherwise into the prompt.
 - Run in a new empty directory, removed after the call, so the CLI has no project files or
-  project settings to pick up.
+  project settings to pick up. The only file put there is agy's hook (below).
+- Request text is untrusted. A CLI must not be able to act on it: no tools, no slash
+  commands and no skills. A prompt that starts with `/` gets a leading newline, because
+  `claude -p` answers built-in commands such as `/help` itself even with slash commands
+  disabled.
 - CLIs also read instruction files from the directories above their working directory. On
   Linux and macOS the directory is therefore created only under a parent that the current
   user owns, where neither it nor any directory above it is writable by group or others
@@ -360,7 +364,8 @@ CLI invocation rules:
   any directory below it. Windows uses the system temp directory, which is per-user. ACLs
   are not inspected.
 - **claude:** `claude -p --output-format json --no-session-persistence --tools ""
-  --strict-mcp-config --safe-mode` plus `--system-prompt-file` and `--model` when given;
+  --strict-mcp-config --safe-mode --disable-slash-commands` plus `--system-prompt-file` and
+  `--model` when given;
   the prompt is read from stdin; `CLAUDECODE` is removed from the environment so the CLI
   does not refuse to run nested. `--safe-mode` turns off `CLAUDE.md` files, hooks, plugins
   and other customizations, and needs a Claude Code version that has the option. The reply
@@ -370,13 +375,26 @@ CLI invocation rules:
   stdin. The config value stops project `AGENTS.md` files from loading; the user's own file
   in the Codex home directory is not affected by it. The reply is the file content.
 - **agy:** `agy --print= --input-format stream-json --output-format stream-json
-  --sandbox` plus `--model` when given. The empty `--print=` value selects print mode. The
+  --sandbox --disable-slash-commands --settings <deny rules>` plus `--model` when given. The
+  empty `--print=` value selects print mode. The
   prompt is written to stdin as one NDJSON line,
   `{"event":"user","message":{"role":"user","content":[{"type":"text","text":"..."}]}}`,
   so it never appears on the command line. The reply is `response` of the `result` event;
   a missing `result` event or a status other than `SUCCESS` raises `RelayError`. Its help
   lists no option that skips instruction files, so only the choice of working directory
   protects it.
+- agy has no option that turns its tools off, and `--sandbox` only restricts its terminal.
+  Two layers stand in for it, both checked with agy 1.6.2:
+  - `--settings` adds deny rules for every rule kind: `command(*)`, `read_file(*)`,
+    `write_file(*)`, `read_url(*)`, `download_url(*)` and `mcp(*)`. A bare `*` rule is
+    dropped without a warning, so each kind is listed.
+  - `.agents/hooks.json` in the working directory holds a `PreToolUse` hook that matches
+    every tool and prints a deny decision. It covers the tools that no rule kind names,
+    such as the browser, scheduling and web search tools. The hook command is a constant
+    that agy runs with `sh -c`, or `cmd /c` on Windows (not checked on Windows). The
+    directory is 0700 and the file 0600.
+- agy saves every call as a conversation in its own store (files with mode 0600 under
+  `~/.gemini`). Its help lists no option to stop that.
 - A missing executable, non-zero exit, timeout or empty reply raises `RelayError`. Its
   message names the backend and includes at most the last 500 characters of stderr.
 - A `CommandRunner` raises `TimeoutError` when the timeout expires (after killing the
@@ -569,8 +587,9 @@ conversation, and nothing blocks the agent's own tools while it writes a reply. 
 | Another local process uses the endpoint                  | Loopback bind only, per-run random token, constant-time compare |
 | Notebook reads real provider keys                        | Kernel environment drops `PROVIDER_ENV_VARS`; placeholders only |
 | Notebook text steers the agent (prompt injection)        | Tool results mark request content as data; instructions forbid tool use |
+| Notebook text makes a headless CLI act (prompt injection) | claude: no tools; agy: deny rules and a deny-all hook; codex: read-only sandbox; claude and agy expand no slash commands or skills |
 | Agent runs notebooks outside the workspace               | MCP paths confined to `root`                                   |
-| Headless CLI acts on files or loads project settings     | Empty temporary working directory, no tools, read-only sandbox |
+| Headless CLI loads project settings                      | Empty temporary working directory                             |
 | Another user plants instruction files above the CLI      | Private parent for the working directory; CLI options that skip them |
 | Command injection through prompts                        | No shell; argument lists; prompts on stdin where supported    |
 | Large or malformed requests                              | Body size limit, strict JSON parsing, provider-shaped errors  |

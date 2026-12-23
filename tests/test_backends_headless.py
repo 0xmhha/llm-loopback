@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -81,6 +82,14 @@ def agy_prompt(stdin_text: object) -> str:
     return prompt
 
 
+AGY_DENY_RULES = [
+    "command(*)",
+    "read_file(*)",
+    "write_file(*)",
+    "read_url(*)",
+    "download_url(*)",
+    "mcp(*)",
+]
 AGY_ARGV = [
     "--print=",
     "--input-format",
@@ -88,7 +97,11 @@ AGY_ARGV = [
     "--output-format",
     "stream-json",
     "--sandbox",
+    "--disable-slash-commands",
+    "--settings",
+    json.dumps({"permissions": {"deny": AGY_DENY_RULES}}),
 ]
+AGY_HOOKS_FILE = Path(".agents") / "hooks.json"
 
 
 class RecordingRunner:
@@ -107,6 +120,8 @@ class RecordingRunner:
         self.calls: list[dict[str, object]] = []
         self.system_prompt_text: str | None = None
         self.system_prompt_mode: int | None = None
+        self.hooks_text: str | None = None
+        self.hooks_modes: tuple[int, int] | None = None
 
     def __call__(
         self,
@@ -133,6 +148,13 @@ class RecordingRunner:
             system_file = Path(argv[list(argv).index("--system-prompt-file") + 1])
             self.system_prompt_text = system_file.read_text(encoding="utf-8")
             self.system_prompt_mode = stat.S_IMODE(system_file.stat().st_mode)
+        hooks_file = cwd / AGY_HOOKS_FILE
+        if hooks_file.exists():
+            self.hooks_text = hooks_file.read_text(encoding="utf-8")
+            self.hooks_modes = (
+                stat.S_IMODE(hooks_file.parent.stat().st_mode),
+                stat.S_IMODE(hooks_file.stat().st_mode),
+            )
         if self.reply_file_text is not None and "--output-last-message" in argv:
             reply_file = Path(argv[list(argv).index("--output-last-message") + 1])
             reply_file.write_text(self.reply_file_text, encoding="utf-8")
@@ -293,7 +315,7 @@ def test_claude_invocation(monkeypatch: pytest.MonkeyPatch) -> None:
     call = runner.call
     argv = call["argv"]
     assert isinstance(argv, list)
-    assert argv[:9] == [
+    assert argv[:10] == [
         "/fake/bin/claude",
         "-p",
         "--output-format",
@@ -303,6 +325,7 @@ def test_claude_invocation(monkeypatch: pytest.MonkeyPatch) -> None:
         "",
         "--strict-mcp-config",
         "--safe-mode",
+        "--disable-slash-commands",
     ]
     assert "--model" not in argv
     assert "gpt-4o" not in argv
@@ -413,6 +436,117 @@ def test_agy_prompt_goes_to_stdin_unchanged(prompt: str) -> None:
 
     assert runner.call["argv"] == ["/fake/bin/agy", *AGY_ARGV]
     assert agy_prompt(runner.call["stdin_text"]) == prompt
+
+
+def agy_hook_command(hooks_text: str | None) -> str:
+    """Return the one command of the deny-all PreToolUse hook in `hooks_text`."""
+    assert hooks_text is not None
+    hooks = json.loads(hooks_text)
+    [spec] = hooks.values()
+    assert set(spec) == {"PreToolUse"}
+    [group] = spec["PreToolUse"]
+    assert group["matcher"] == "*"
+    [handler] = group["hooks"]
+    assert handler["type"] == "command"
+    command = handler["command"]
+    assert isinstance(command, str)
+    return command
+
+
+def test_agy_denies_every_permission_rule_kind() -> None:
+    runner = RecordingRunner(result=CommandResult(0, agy_output("ok"), ""))
+    make_headless(Backend.AGY, runner=runner, which=found)(make_request())
+    argv = runner.call["argv"]
+    assert isinstance(argv, list)
+    settings = json.loads(argv[argv.index("--settings") + 1])
+    assert settings == {"permissions": {"deny": AGY_DENY_RULES}}
+    assert "*" not in settings["permissions"]["deny"]
+
+
+def test_agy_runs_with_a_private_hook_that_denies_every_tool() -> None:
+    runner = RecordingRunner(result=CommandResult(0, agy_output("ok"), ""))
+    make_headless(Backend.AGY, runner=runner, which=found)(make_request())
+    assert runner.call["cwd_entries"] == [".agents"]
+    agy_hook_command(runner.hooks_text)
+    if sys.platform != "win32":
+        assert runner.hooks_modes == (0o700, 0o600)
+    cwd = runner.call["cwd"]
+    assert isinstance(cwd, Path)
+    assert not cwd.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="agy runs hooks with sh on POSIX only")
+def test_agy_hook_command_prints_a_deny_decision() -> None:
+    runner = RecordingRunner(result=CommandResult(0, agy_output("ok"), ""))
+    make_headless(Backend.AGY, runner=runner, which=found)(make_request())
+    command = agy_hook_command(runner.hooks_text)
+    completed = subprocess.run(  # noqa: S603 - the hook command is a module constant
+        ["/bin/sh", "-c", command],
+        input='{"toolCall": {"name": "run_command"}}',
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    decision = json.loads(completed.stdout)
+    assert decision["decision"] == "deny"
+    assert set(decision) == {"decision", "reason"}
+
+
+def test_agy_hook_command_on_windows_uses_echo_without_cmd_metacharacters() -> None:
+    command = agy_hook_command(headless._agy_hooks_json("win32"))
+    assert command.startswith("echo {")
+    decision = json.loads(command.removeprefix("echo "))
+    assert decision["decision"] == "deny"
+    assert not set(command) & set("&|<>^%!")
+
+
+@pytest.mark.parametrize("backend", [Backend.CLAUDE, Backend.CODEX])
+def test_other_backends_get_no_workspace_files(backend: Backend) -> None:
+    runner = RecordingRunner(result=CommandResult(0, CLAUDE_OK, ""), reply_file_text="ok")
+    make_headless(backend, runner=runner, which=found)(make_request())
+    assert runner.call["cwd_entries"] == []
+    assert runner.hooks_text is None
+
+
+def stdin_prompt(backend: Backend, stdin_text: object) -> str:
+    if backend is Backend.AGY:
+        return agy_prompt(stdin_text)
+    assert isinstance(stdin_text, str)
+    return stdin_text
+
+
+@pytest.mark.parametrize("backend", sorted(HEADLESS_BACKENDS))
+def test_a_prompt_that_starts_with_a_slash_gets_a_leading_newline(backend: Backend) -> None:
+    output = agy_output("ok") if backend is Backend.AGY else CLAUDE_OK
+    runner = RecordingRunner(result=CommandResult(0, output, ""), reply_file_text="ok")
+    make_headless(backend, runner=runner, which=found)(make_request(user("/help me")))
+    assert stdin_prompt(backend, runner.call["stdin_text"]) == "\n/help me"
+
+
+@pytest.mark.parametrize("prompt", ["What does /help do?", " /help", "\n/help", "a/b"])
+def test_a_slash_after_the_first_character_is_left_alone(prompt: str) -> None:
+    runner = RecordingRunner(result=CommandResult(0, CLAUDE_OK, ""))
+    make_headless(Backend.CLAUDE, runner=runner, which=found)(make_request(user(prompt)))
+    assert runner.call["stdin_text"] == prompt
+
+
+@pytest.mark.parametrize("relative", ["../escape.json", "/abs/escape.json", "a/../../x"])
+def test_workspace_files_must_stay_inside_the_directory(tmp_path: Path, relative: str) -> None:
+    with pytest.raises(ValueError, match="must stay inside"):
+        headless._write_workspace_files(tmp_path, ((relative, "{}"),))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_failing_to_prepare_the_run_becomes_relay_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(work_dir: Path, files: object) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(headless, "_write_workspace_files", refuse)
+    runner = RecordingRunner(result=CommandResult(0, agy_output("ok"), ""))
+    with pytest.raises(RelayError, match="could not prepare the agy CLI run: Permission denied"):
+        make_headless(Backend.AGY, runner=runner, which=found)(make_request())
+    assert runner.calls == []
 
 
 def test_every_call_gets_a_fresh_empty_working_directory_that_is_removed() -> None:
@@ -724,12 +858,12 @@ def test_real_runner_with_fake_cli(backend: Backend, fake_clis: Path, tmp_path: 
     assert record["env"]["CLAUDECODE"] is None
     assert record["env"]["KEEP_ME"] == "kept"
     cwd = Path(record["cwd"])
-    assert record["cwd_entries"] == []
+    assert record["cwd_entries"] == ([".agents"] if backend is Backend.AGY else [])
     assert not cwd.exists()
     assert cwd.resolve() != Path.cwd().resolve()
     argv = record["argv"]
     if backend is Backend.CLAUDE:
-        assert argv[:8] == [
+        assert argv[:9] == [
             "-p",
             "--output-format",
             "json",
@@ -738,6 +872,7 @@ def test_real_runner_with_fake_cli(backend: Backend, fake_clis: Path, tmp_path: 
             "",
             "--strict-mcp-config",
             "--safe-mode",
+            "--disable-slash-commands",
         ]
         assert record["stdin"] == "Say hi"
         assert record["system_text"] == "Be brief."

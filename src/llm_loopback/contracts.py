@@ -97,7 +97,7 @@ class Backend(enum.StrEnum):
     CODEX = "codex"
     """A one-shot `codex exec` process."""
     AGY = "agy"
-    """A one-shot `agy -p` process."""
+    """A one-shot `agy --print` process."""
 
 
 HEADLESS_BACKENDS: frozenset[Backend] = frozenset({Backend.CLAUDE, Backend.CODEX, Backend.AGY})

@@ -41,7 +41,7 @@ flowchart LR
     K -- "SDK call to 127.0.0.1" --> EP["llm-loopback<br/>local endpoint"]
     EP --> R{"Route by provider"}
     R -- "session" --> S["Your agent CLI conversation<br/>(MCP tools)"]
-    R -- "headless" --> H["One-shot CLI<br/>claude -p / codex exec / agy -p"]
+    R -- "headless" --> H["One-shot CLI<br/>claude -p / codex exec / agy --print"]
     S -- "answer" --> EP
     H -- "answer" --> EP
     EP -- "SDK-shaped response" --> K
@@ -65,7 +65,7 @@ flowchart LR
 | ----------- | ------------------------ | ------------ |
 | Claude Code | `claude mcp add`         | `claude -p`  |
 | Codex CLI   | `~/.codex/config.toml`   | `codex exec` |
-| Antigravity | `agy mcp add`            | `agy -p`     |
+| Antigravity | `agy mcp add`            | `agy --print` |
 
 Codex CLI headless mode follows Codex's documented flags but has not been tested against a
 real install yet.
@@ -220,8 +220,13 @@ usage is estimated.
 - Prompts leave your machine only through the agent CLI you choose, under that CLI's own
   sign-in and terms.
 - Headless CLIs run without a shell, in an empty temporary directory, and without provider
-  credentials in their environment. Claude Code runs with its tools disabled, Codex in a
-  read-only sandbox and Antigravity with `--sandbox`.
+  credentials in their environment. Request text is treated as untrusted:
+  - Claude Code runs with its tools, slash commands and skills disabled.
+  - Antigravity runs with slash commands and skills disabled, deny rules for commands,
+    file access, URL reads, downloads and MCP tools, and a hook that refuses every other
+    tool. It still saves each call in its own conversation store.
+  - Codex runs in a read-only sandbox.
+  - A prompt that starts with `/` reaches the model as text, not as a CLI command.
 - llm-loopback writes nothing to disk except the notebook you ask for with `--output`.
 - In session mode, request content is presented to the agent as untrusted data. A
   notebook can still try to steer the agent, so run only notebooks you trust.

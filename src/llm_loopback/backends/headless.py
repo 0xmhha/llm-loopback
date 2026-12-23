@@ -4,6 +4,11 @@ Each call runs `claude -p`, `codex exec` or `agy --print` in a new empty directo
 the current user can reach from above, without a shell, using the CLI's own sign-in. Provider
 API keys are removed from the environment so a CLI never falls back to a key, and so `claude`
 does not refuse to run because it was started from inside another Claude Code session.
+
+Request text is untrusted, so the CLIs run without the means to act on it: `claude` gets no
+tools, `agy` gets deny rules and a hook that refuses every tool call, and neither expands
+slash commands or skills. A prompt that starts with `/` gets a leading newline so that no
+CLI reads it as a command.
 """
 
 from __future__ import annotations
@@ -11,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -56,7 +62,7 @@ RUN_STOPPED_MESSAGE = "run stopped"
 _TEMP_PREFIX = "llm-loopback-"
 _PARENT_SESSION_ENV = "CLAUDECODE"
 """Set by Claude Code in child processes; `claude -p` refuses to start while it is set."""
-_SYSTEM_PROMPT_FILE_MODE = 0o600
+_PRIVATE_FILE_MODE = 0o600
 
 _EXECUTABLES: Mapping[Backend, str] = {
     Backend.CLAUDE: "claude",
@@ -64,6 +70,53 @@ _EXECUTABLES: Mapping[Backend, str] = {
     Backend.AGY: "agy",
 }
 _AGY_SUCCESS_STATUS = "SUCCESS"
+
+_SLASH_COMMAND_PREFIX = "/"
+_SLASH_COMMAND_ESCAPE = "\n"
+"""Put before a prompt that starts with `/`; the CLIs then pass the text to the model."""
+
+_AGY_DENY_RULES: tuple[str, ...] = (
+    "command(*)",
+    "read_file(*)",
+    "write_file(*)",
+    "read_url(*)",
+    "download_url(*)",
+    "mcp(*)",
+)
+"""agy permission rules that refuse every target of each rule kind.
+
+agy drops a bare `*` rule without a warning, so each kind is listed on its own.
+"""
+_AGY_SETTINGS = json.dumps({"permissions": {"deny": list(_AGY_DENY_RULES)}})
+
+_AGY_HOOKS_FILE = ".agents/hooks.json"
+"""Where agy looks for workspace hooks, relative to its working directory."""
+_AGY_DENY_DECISION = json.dumps(
+    {"decision": "deny", "reason": "llm-loopback runs agy without tools"},
+    separators=(",", ":"),
+)
+
+
+def _agy_hooks_json(platform: str = sys.platform) -> str:
+    """Return the `hooks.json` text with a `PreToolUse` hook that denies every tool call.
+
+    A hook that matches every tool also covers the tools that no permission rule names,
+    such as the browser, scheduling and web search tools. agy runs the command with `sh -c`,
+    or `cmd /c` on Windows; it is a constant, and no request text reaches it.
+    """
+    if platform == "win32":
+        # cmd's echo prints the rest of the line unchanged; the decision has no character
+        # that cmd would interpret. Not checked on Windows.
+        command = f"echo {_AGY_DENY_DECISION}"
+    else:
+        command = f"printf '%s' {shlex.quote(_AGY_DENY_DECISION)}"
+    hook = {"type": "command", "command": command, "timeout": 10}
+    return json.dumps(
+        {"llm-loopback-no-tools": {"PreToolUse": [{"matcher": "*", "hooks": [hook]}]}}
+    )
+
+
+_PRIVATE_DIR_MODE = 0o700
 
 _HEADERS: Mapping[Role, str] = {
     Role.USER: "[User]",
@@ -340,12 +393,40 @@ class _Invocation:
     argv: tuple[str, ...]
     stdin_text: str | None
     reply_file: Path | None = None
+    workspace_files: tuple[tuple[str, str], ...] = ()
+    """Relative paths and contents to create in the working directory before the run."""
 
 
 def _write_private_file(path: Path, text: str) -> None:
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, _SYSTEM_PROMPT_FILE_MODE)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, _PRIVATE_FILE_MODE)
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
         handle.write(text)
+
+
+def _write_workspace_files(work_dir: Path, files: Sequence[tuple[str, str]]) -> None:
+    """Create each file below `work_dir`, readable only by the current user.
+
+    Raises:
+        ValueError: A path is absolute or leaves `work_dir`.
+    """
+    for relative, text in files:
+        if Path(relative).is_absolute() or ".." in Path(relative).parts:
+            raise ValueError(f"workspace file path must stay inside the directory: {relative}")
+        path = work_dir / relative
+        for parent in reversed(path.relative_to(work_dir).parents[:-1]):
+            (work_dir / parent).mkdir(mode=_PRIVATE_DIR_MODE, exist_ok=True)
+        _write_private_file(path, text)
+
+
+def _escape_slash(prompt: str) -> str:
+    """Return `prompt` with a leading newline if it starts with `/`.
+
+    `claude -p` answers built-in commands such as `/help` itself even with slash commands
+    disabled, so the notebook would get the CLI's text instead of a model reply.
+    """
+    if prompt.startswith(_SLASH_COMMAND_PREFIX):
+        return _SLASH_COMMAND_ESCAPE + prompt
+    return prompt
 
 
 def _with_system_prompt(system: str | None, prompt: str) -> str:
@@ -368,6 +449,8 @@ def _claude_invocation(
         "--strict-mcp-config",
         # No CLAUDE.md, hooks, plugins or other customizations.
         "--safe-mode",
+        # Built-in commands such as /help still answer for the model; see _escape_slash.
+        "--disable-slash-commands",
     ]
     if system is not None:
         system_file = scratch / "system-prompt.txt"
@@ -409,7 +492,8 @@ def _agy_invocation(
 ) -> _Invocation:
     del scratch
     # The empty `--print=` value selects print mode; the prompt goes to stdin as one NDJSON
-    # line, so it never appears on the command line.
+    # line, so it never appears on the command line. agy has no option that turns its tools
+    # off, so the deny rules and the workspace hook take their place.
     argv = [
         executable,
         "--print=",
@@ -418,12 +502,19 @@ def _agy_invocation(
         "--output-format",
         "stream-json",
         "--sandbox",
+        "--disable-slash-commands",
+        "--settings",
+        _AGY_SETTINGS,
     ]
     if model:
         argv += ["--model", model]
     content = [{"type": "text", "text": _with_system_prompt(system, prompt)}]
     message = {"event": "user", "message": {"role": "user", "content": content}}
-    return _Invocation(tuple(argv), stdin_text=json.dumps(message) + "\n")
+    return _Invocation(
+        tuple(argv),
+        stdin_text=json.dumps(message) + "\n",
+        workspace_files=((_AGY_HOOKS_FILE, _agy_hooks_json()),),
+    )
 
 
 def _encodable(text: str) -> str:
@@ -549,6 +640,7 @@ class _HeadlessResponder:
         system = _encodable(system) if system is not None else None
         if not prompt.strip():
             raise RelayError(f"{self._name}: the request has no user message to answer")
+        prompt = _escape_slash(prompt)
         executable = self._which(_EXECUTABLES[self._backend])
         if executable is None:
             raise RelayError(
@@ -558,9 +650,16 @@ class _HeadlessResponder:
         work_dir = Path(tempfile.mkdtemp(prefix=_TEMP_PREFIX, dir=self._work_parent()))
         scratch_dir = Path(tempfile.mkdtemp(prefix=_TEMP_PREFIX))
         try:
-            invocation = _BUILDERS[self._backend](
-                executable, system, prompt, self._model, scratch_dir
-            )
+            try:
+                invocation = _BUILDERS[self._backend](
+                    executable, system, prompt, self._model, scratch_dir
+                )
+                _write_workspace_files(work_dir, invocation.workspace_files)
+            except OSError as exc:
+                raise RelayError(
+                    f"could not prepare the {self._name} CLI run: "
+                    f"{exc.strerror or type(exc).__name__}"
+                ) from exc
             result = self._run(invocation, work_dir)
             return self._parse(result, invocation.reply_file)
         finally:
