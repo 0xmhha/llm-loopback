@@ -127,6 +127,7 @@ _BACKEND_ALIASES: Mapping[str, Backend] = {
 PROVIDER_ENV_VARS: frozenset[str] = frozenset(
     {
         "OPENAI_API_KEY",
+        "CODEX_API_KEY",
         "OPENAI_BASE_URL",
         "OPENAI_API_BASE",
         "OPENAI_ORG_ID",

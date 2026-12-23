@@ -57,6 +57,15 @@ def user(text: str) -> Message:
     return Message(Role.USER, text)
 
 
+def codex_output(*item_types: str) -> str:
+    """Return NDJSON shaped like `codex exec --json` output with the given extra items."""
+    events: list[JSONValue] = [{"type": "thread.started", "thread_id": "t-1"}]
+    for kind in (*item_types, "agent_message"):
+        events.append({"type": "item.completed", "item": {"id": "i", "type": kind}})
+    events.append({"type": "turn.completed", "usage": {}})
+    return "".join(json.dumps(event) + "\n" for event in events)
+
+
 def agy_output(response: JSONValue, *, status: str = "SUCCESS", **extra: JSONValue) -> str:
     """Return NDJSON shaped like `agy --output-format stream-json` output."""
     events: list[JSONValue] = [
@@ -111,6 +120,12 @@ CODEX_SETTINGS = [
     "features.plugins=false",
     "features.hooks=false",
     "features.goals=false",
+    "features.sleep_tool=false",
+    "features.browser_use=false",
+    "features.computer_use=false",
+    "features.tool_suggest=false",
+    "features.multi_agent=false",
+    "features.skill_mcp_dependency_install=false",
 ]
 CODEX_ARGV = [
     "exec",
@@ -122,6 +137,7 @@ CODEX_ARGV = [
     "--ignore-user-config",
     "--ignore-rules",
     "--ephemeral",
+    "--json",
     *(part for setting in CODEX_SETTINGS for part in ("--config", setting)),
     "--output-last-message",
 ]
@@ -161,7 +177,7 @@ class RecordingRunner:
     ) -> None:
         self.version = version
         self.version_calls = 0
-        self.result = result if result is not None else CommandResult(0, "", "")
+        self.result = result if result is not None else CommandResult(0, codex_output(), "")
         self.reply_file_text = reply_file_text
         self.raises = raises
         self.calls: list[dict[str, object]] = []
@@ -470,6 +486,8 @@ def test_agy_with_a_new_enough_version_is_asked_once(version: str) -> None:
     [
         ("1.5.26\n", r"agy CLI 1\.5\.26 is too old .* 1\.5\.27 or later"),
         ("0.9.99", "too old"),
+        ("Update available: 1.6.3\n1.5.26\n", "too old"),
+        ("go1.24.3 agy 1.5.26", "too old"),
         ("1.6", "did not report a version"),
         ("", "did not report a version"),
     ],
@@ -491,6 +509,68 @@ def test_other_backends_are_not_asked_for_a_version(backend: Backend) -> None:
     runner = RecordingRunner(result=CommandResult(0, CLAUDE_OK, ""), reply_file_text="ok")
     make_headless(backend, runner=runner, which=found)(make_request())
     assert runner.version_calls == 0
+
+
+def test_agy_version_is_checked_again_for_another_executable() -> None:
+    paths = iter(["/a/agy", "/a/agy", "/b/agy"])
+    runner = RecordingRunner(result=CommandResult(0, agy_output("ok"), ""))
+    responder = make_headless(Backend.AGY, runner=runner, which=lambda _: next(paths))
+    for _ in range(3):
+        responder(make_request())
+    assert runner.version_calls == 2
+
+
+@pytest.mark.parametrize(
+    "item", ["command_execution", "file_change", "mcp_tool_call", "web_search", "something_new"]
+)
+def test_codex_reply_is_dropped_when_a_tool_ran(item: str) -> None:
+    runner = RecordingRunner(
+        result=CommandResult(0, codex_output(item), ""), reply_file_text="secret file content"
+    )
+    with pytest.raises(RelayError, match=f"used a tool: {item}") as info:
+        make_headless(Backend.CODEX, runner=runner, which=found)(make_request())
+    assert "secret" not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    ("line", "message"),
+    [
+        ('{"item": {"type": "command_execution", "command": "a\u2028b"}}', "used a tool"),
+        ('{"item": ' + "[" * 200_000 + "]" * 200_000 + "}", "nested too deeply"),
+    ],
+    ids=["unicode-line-separator", "deep-nesting"],
+)
+def test_a_tool_event_cannot_hide_in_an_odd_line(line: str, message: str) -> None:
+    result = CommandResult(0, line + "\n" + codex_output(), "")
+    runner = RecordingRunner(result=result, reply_file_text="ok")
+    with pytest.raises(RelayError, match=message):
+        make_headless(Backend.CODEX, runner=runner, which=found)(make_request())
+
+
+def test_codex_reply_is_kept_when_tool_requests_were_refused() -> None:
+    stdout = codex_output("error", "reasoning", "todo_list", "tool_call")
+    runner = RecordingRunner(result=CommandResult(0, stdout, ""), reply_file_text="ok")
+    assert make_headless(Backend.CODEX, runner=runner, which=found)(make_request()) == "ok"
+
+
+@pytest.mark.parametrize("stdout", ["", "plain text\n", "[1]\n"])
+def test_codex_reply_without_events_is_refused(stdout: str) -> None:
+    runner = RecordingRunner(result=CommandResult(0, stdout, ""), reply_file_text="ok")
+    with pytest.raises(RelayError, match="no events"):
+        make_headless(Backend.CODEX, runner=runner, which=found)(make_request())
+
+
+@pytest.mark.parametrize(("state", "dropped"), [("DONE", True), ("ERROR", False)])
+def test_agy_reply_is_dropped_only_when_a_tool_ran(state: str, dropped: bool) -> None:
+    step = {"step_type": "tool", "state": state, "tool_name": "read_file"}
+    stdout = json.dumps({"event": "step_update", "step_update": step}) + "\n" + agy_output("ok")
+    runner = RecordingRunner(result=CommandResult(0, stdout, ""))
+    responder = make_headless(Backend.AGY, runner=runner, which=found)
+    if dropped:
+        with pytest.raises(RelayError, match="used a tool: read_file"):
+            responder(make_request())
+    else:
+        assert responder(make_request()) == "ok"
 
 
 def test_agy_model_is_added_to_argv() -> None:
@@ -877,6 +957,7 @@ if name == "claude":
     print(json.dumps({{"type": "result", "is_error": False, "result": "claude says hi"}}))
 elif name == "codex":
     Path(argv[argv.index("--output-last-message") + 1]).write_text("codex says hi\\n")
+    print(json.dumps({{"type": "turn.completed"}}))
 else:
     result = {{"status": "SUCCESS", "response": "agy says hi"}}
     print(json.dumps({{"event": "init"}}))

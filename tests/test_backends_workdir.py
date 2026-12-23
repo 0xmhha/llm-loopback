@@ -45,6 +45,7 @@ reply = " ".join(found) or "clean"
 argv = sys.argv[1:]
 if "--output-last-message" in argv:
     Path(argv[argv.index("--output-last-message") + 1]).write_text(reply)
+    print(json.dumps({{"type": "turn.completed"}}))
 elif "--input-format" in argv:
     result = {{"status": "SUCCESS", "response": reply}}
     print(json.dumps({{"event": "result", "result": result}}))

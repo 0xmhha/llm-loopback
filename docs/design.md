@@ -349,7 +349,7 @@ CLI invocation rules:
   to a temporary file with mode 0600 when the CLI accepts one, otherwise into the prompt.
 - Run in a new empty directory, removed after the call, so the CLI has no project files or
   project settings to pick up. The only file put there is agy's hook (below).
-- Request text is untrusted. A CLI must not be able to act on it or add local files to it.
+- Request text is untrusted. A CLI must not be able to act on it or read files because of it.
   A prompt that starts with `/` gets a leading newline, because `claude -p` answers built-in
   commands such as `/help` itself even with slash commands disabled.
 - CLIs also read instruction files from the directories above their working directory. On
@@ -372,21 +372,26 @@ CLI invocation rules:
   `CLAUDE_CODE_DISABLE_ATTACHMENTS=1` and the `Read` deny rule each stop that; both are set.
   Checked with Claude Code 2.1.357.
 - **codex:** `codex exec --skip-git-repo-check --sandbox read-only --color never
-  --ignore-user-config --ignore-rules --ephemeral --config <setting>...
+  --ignore-user-config --ignore-rules --ephemeral --json --config <setting>...
   --output-last-message <file> -`; the prompt is read from stdin. The reply is the file
   content.
   - The read-only sandbox blocks writes but not reads, so the settings also turn off the
     shell, code execution, image viewing, web search, connectors, plugins, hooks and
-    subagents (`_CODEX_CONFIG` in the module).
+    subagents (`_CODEX_CONFIG` in the module). The model still sees a few tools, such as
+    asking the user or code execution that fails when called; none of them worked in tests.
+  - Codex refuses to start on a setting it does not know, but silently ignores one it has
+    retired. The backend therefore reads the `--json` events and raises `RelayError` when an
+    item is anything but text, reasoning, a warning or a bare tool request, so the notebook
+    never gets a reply that a tool contributed to.
   - `--ignore-user-config` keeps MCP servers from the user's `config.toml` out. The model and
     other choices in that file do not apply either; sign-in still works from the Codex home
-    directory. `--ephemeral` saves no session file.
+    directory. Configuration that an administrator installs system-wide was not tested.
+    `--ephemeral` saves no session file.
   - `project_doc_max_bytes=0` stops project `AGENTS.md` files from loading; the user's own
     file in the Codex home directory still loads. The text of a skill the user installed is
     still added when the prompt names it as `$skill`.
-  - Codex refuses to start on a setting it does not know, so an incompatible version raises
-    `RelayError` instead of running with tools on. Checked with codex-cli 0.180.0-alpha.5
-    against a fake local API, not with a signed-in account.
+  - Checked with codex-cli 0.175.0 and 0.180.0 against a fake local API, not with a
+    signed-in account.
 - **agy:** `agy --print= --input-format stream-json --output-format stream-json
   --sandbox --disable-slash-commands --settings <deny rules>` plus `--model` when given. The
   empty `--print=` value selects print mode. The
@@ -410,6 +415,8 @@ CLI invocation rules:
     layer. The directory is 0700 and the file 0600.
   - Versions before 1.5.27 ignore the hook's decision for some tools. The first call asks
     `agy --version` and raises `RelayError` for an older or unknown version.
+  - A tool step that ends as `DONE` instead of `ERROR` was not denied. The backend then
+    raises `RelayError` and drops the reply.
 - agy saves every call as a conversation in its own store (files with mode 0600 under
   `~/.gemini`). Its help lists no option to stop that.
 - A missing executable, non-zero exit, timeout or empty reply raises `RelayError`. Its
@@ -604,7 +611,7 @@ conversation, and nothing blocks the agent's own tools while it writes a reply. 
 | Another local process uses the endpoint                  | Loopback bind only, per-run random token, constant-time compare |
 | Notebook reads real provider keys                        | Kernel environment drops `PROVIDER_ENV_VARS`; placeholders only |
 | Notebook text steers the agent (prompt injection)        | Tool results mark request content as data; instructions forbid tool use |
-| Notebook text makes a headless CLI act (prompt injection) | claude: no tools, no `@path` reads; codex: tool features off, read-only sandbox; agy: deny rules and a deny-all hook; claude and agy expand no slash commands or skills |
+| Notebook text makes a headless CLI act (prompt injection) | claude: no tools, no `@path` reads; codex: tool features off, read-only sandbox; agy: deny rules and a deny-all hook; codex and agy: reply dropped if a tool ran; claude and agy expand no slash commands or skills |
 | Agent runs notebooks outside the workspace               | MCP paths confined to `root`                                   |
 | Headless CLI loads project settings                      | Empty temporary working directory                             |
 | Another user plants instruction files above the CLI      | Private parent for the working directory; CLI options that skip them |

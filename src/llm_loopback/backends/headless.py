@@ -27,7 +27,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Protocol
@@ -73,6 +73,16 @@ _EXECUTABLES: Mapping[Backend, str] = {
     Backend.AGY: "agy",
 }
 _AGY_SUCCESS_STATUS = "SUCCESS"
+_AGY_TOOL_STEP = "tool"
+_AGY_STEP_DONE = "DONE"
+"""State of a step that ran; a denied tool call ends as `ERROR`."""
+_CODEX_TEXT_ITEMS = frozenset({"agent_message", "reasoning", "error", "todo_list", "tool_call"})
+"""Codex event items of a run in which no tool did anything.
+
+A `tool_call` item only says that the model asked. A command, file change, MCP call or web
+search that Codex starts has an item type of its own.
+"""
+_TOOL_USED_MESSAGE = "the reply was dropped because the CLI used a tool"
 
 _SLASH_COMMAND_PREFIX = "/"
 _SLASH_COMMAND_ESCAPE = "\n"
@@ -104,12 +114,18 @@ _CODEX_CONFIG: tuple[str, ...] = (
     "features.plugins=false",
     "features.hooks=false",
     "features.goals=false",
+    "features.sleep_tool=false",
+    "features.browser_use=false",
+    "features.computer_use=false",
+    "features.tool_suggest=false",
+    "features.multi_agent=false",
+    "features.skill_mcp_dependency_install=false",
 )
-"""Codex settings that leave the model no tool to act with.
+"""Codex settings that leave the model no working tool to act with.
 
 The read-only sandbox alone still lets a shell command read any file the user can read. Codex
-refuses to start when it does not know one of these settings, so a version that renames one
-fails instead of running with the tool on.
+refuses to start on a setting it does not know but silently ignores one it has retired, so
+`_refuse_codex_tool_use` also checks what the run did.
 """
 
 _AGY_DENY_RULES: tuple[str, ...] = (
@@ -526,6 +542,8 @@ def _codex_invocation(
         "--ignore-rules",
         # Save no session file with the prompt and reply.
         "--ephemeral",
+        # Events on stdout show whether a tool ran; the reply comes from the file.
+        "--json",
     ]
     for setting in _CODEX_CONFIG:
         argv += ["--config", setting]
@@ -594,8 +612,39 @@ def _parse_claude(result: CommandResult, reply_file: Path | None) -> str:
     return reply
 
 
+def _json_events(stdout: str) -> list[dict[str, JSONValue]]:
+    """Return the JSON objects in NDJSON output, skipping every other line.
+
+    Raises:
+        ValueError: A line is nested too deeply to read, so it could hide a tool event.
+    """
+    events: list[dict[str, JSONValue]] = []
+    # Split on newlines only: a JSON string may hold other Unicode line separators.
+    for line in stdout.split("\n"):
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        except RecursionError as exc:
+            raise ValueError("an output event is nested too deeply") from exc
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+def _refuse_codex_tool_use(events: Iterable[Mapping[str, JSONValue]]) -> None:
+    """Raise ValueError for an event that is not part of a plain text answer."""
+    for event in events:
+        item = event.get("item")
+        if isinstance(item, dict) and item.get("type") not in _CODEX_TEXT_ITEMS:
+            raise ValueError(f"{_TOOL_USED_MESSAGE}: {item.get('type')}")
+
+
 def _parse_codex(result: CommandResult, reply_file: Path | None) -> str:
-    del result
+    events = _json_events(result.stdout)
+    if not events:
+        raise ValueError("output has no events, so tool use cannot be ruled out")
+    _refuse_codex_tool_use(events)
     if reply_file is None:
         raise ValueError("no reply file")
     try:
@@ -604,25 +653,33 @@ def _parse_codex(result: CommandResult, reply_file: Path | None) -> str:
         raise ValueError("the CLI wrote no last-message file") from exc
 
 
-def _find_agy_result(stdout: str) -> dict[str, JSONValue] | None:
+def _find_agy_result(events: Iterable[Mapping[str, JSONValue]]) -> dict[str, JSONValue] | None:
     """Return the body of the last `result` event in agy's NDJSON output."""
     found: dict[str, JSONValue] | None = None
-    # Split on newlines only: a JSON string may hold other Unicode line separators.
-    for line in stdout.split("\n"):
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(event, dict) and event.get("event") == "result":
-            body = event.get("result")
-            if isinstance(body, dict):
-                found = body
+    for event in events:
+        body = event.get("result")
+        if event.get("event") == "result" and isinstance(body, dict):
+            found = body
     return found
+
+
+def _refuse_agy_tool_use(events: Iterable[Mapping[str, JSONValue]]) -> None:
+    """Raise ValueError if a tool call went through instead of being denied."""
+    for event in events:
+        step = event.get("step_update")
+        if (
+            isinstance(step, dict)
+            and step.get("step_type") == _AGY_TOOL_STEP
+            and step.get("state") == _AGY_STEP_DONE
+        ):
+            raise ValueError(f"{_TOOL_USED_MESSAGE}: {step.get('tool_name')}")
 
 
 def _parse_agy(result: CommandResult, reply_file: Path | None) -> str:
     del reply_file
-    body = _find_agy_result(result.stdout)
+    events = _json_events(result.stdout)
+    _refuse_agy_tool_use(events)
+    body = _find_agy_result(events)
     if body is None:
         raise ValueError("output has no result event")
     if body.get("status") != _AGY_SUCCESS_STATUS:
@@ -648,6 +705,10 @@ _PARSERS: Mapping[Backend, _ReplyParser] = {
     Backend.CODEX: _parse_codex,
     Backend.AGY: _parse_agy,
 }
+
+
+def _dotted(version: tuple[int, ...]) -> str:
+    return ".".join(str(part) for part in version)
 
 
 def _child_environment(extra: Sequence[tuple[str, str]] = ()) -> dict[str, str]:
@@ -681,7 +742,8 @@ class _HeadlessResponder:
         self._which = which
         self._model = model
         self._cancel = threading.Event()
-        self._version_ok = backend is not Backend.AGY
+        self._checked_executable: str | None = None
+        """The agy executable whose version was accepted."""
 
     def close(self) -> None:
         """Stop in-flight CLI processes and refuse new calls. Safe to call repeatedly."""
@@ -716,7 +778,7 @@ class _HeadlessResponder:
                     f"could not prepare the {self._name} CLI run: "
                     f"{exc.strerror or type(exc).__name__}"
                 ) from exc
-            if not self._version_ok:
+            if self._backend is Backend.AGY and executable != self._checked_executable:
                 self._require_agy_version(executable, work_dir)
             result = self._run(invocation, work_dir)
             return self._parse(result, invocation.reply_file)
@@ -727,16 +789,20 @@ class _HeadlessResponder:
     def _require_agy_version(self, executable: str, work_dir: Path) -> None:
         """Refuse an agy that is too old to honor the deny-all hook, or of unknown version."""
         result = self._run(_Invocation((executable, "--version"), stdin_text=None), work_dir)
-        match = _VERSION_PATTERN.search(result.stdout)
-        if match is None:
+        versions = [
+            (int(major), int(minor), int(patch))
+            for major, minor, patch in _VERSION_PATTERN.findall(result.stdout)
+        ]
+        if not versions:
             raise RelayError(f"{self._name} CLI did not report a version")
-        if tuple(int(part) for part in match.groups()) < _AGY_MIN_VERSION:
-            needed = ".".join(str(part) for part in _AGY_MIN_VERSION)
+        # The output may name another version too, such as an available update.
+        lowest = min(versions)
+        if lowest < _AGY_MIN_VERSION:
             raise RelayError(
-                f"{self._name} CLI {match.group()} is too old to run without tools; "
-                f"update it to {needed} or later"
+                f"{self._name} CLI {_dotted(lowest)} is too old to run without tools; "
+                f"update it to {_dotted(_AGY_MIN_VERSION)} or later"
             )
-        self._version_ok = True
+        self._checked_executable = executable
 
     def _run(self, invocation: _Invocation, work_dir: Path) -> CommandResult:
         try:
