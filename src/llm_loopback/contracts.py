@@ -97,7 +97,7 @@ class Backend(enum.StrEnum):
     CODEX = "codex"
     """A one-shot `codex exec` process."""
     AGY = "agy"
-    """A one-shot `agy -p` process."""
+    """A one-shot `agy --print` process."""
 
 
 HEADLESS_BACKENDS: frozenset[Backend] = frozenset({Backend.CLAUDE, Backend.CODEX, Backend.AGY})
@@ -127,6 +127,7 @@ _BACKEND_ALIASES: Mapping[str, Backend] = {
 PROVIDER_ENV_VARS: frozenset[str] = frozenset(
     {
         "OPENAI_API_KEY",
+        "CODEX_API_KEY",
         "OPENAI_BASE_URL",
         "OPENAI_API_BASE",
         "OPENAI_ORG_ID",

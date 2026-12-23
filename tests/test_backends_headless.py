@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -56,6 +57,15 @@ def user(text: str) -> Message:
     return Message(Role.USER, text)
 
 
+def codex_output(*item_types: str) -> str:
+    """Return NDJSON shaped like `codex exec --json` output with the given extra items."""
+    events: list[JSONValue] = [{"type": "thread.started", "thread_id": "t-1"}]
+    for kind in (*item_types, "agent_message"):
+        events.append({"type": "item.completed", "item": {"id": "i", "type": kind}})
+    events.append({"type": "turn.completed", "usage": {}})
+    return "".join(json.dumps(event) + "\n" for event in events)
+
+
 def agy_output(response: JSONValue, *, status: str = "SUCCESS", **extra: JSONValue) -> str:
     """Return NDJSON shaped like `agy --output-format stream-json` output."""
     events: list[JSONValue] = [
@@ -64,6 +74,13 @@ def agy_output(response: JSONValue, *, status: str = "SUCCESS", **extra: JSONVal
         {"event": "result", "result": {"status": status, "response": response, **extra}},
     ]
     return "".join(json.dumps(event) + "\n" for event in events)
+
+
+def ok_output(backend: Backend) -> str:
+    """Return the stdout of a successful run of the given CLI that answers "ok"."""
+    if backend is Backend.CODEX:
+        return codex_output()
+    return agy_output("ok") if backend is Backend.AGY else '{"result": "ok"}'
 
 
 def agy_prompt(stdin_text: object) -> str:
@@ -81,6 +98,65 @@ def agy_prompt(stdin_text: object) -> str:
     return prompt
 
 
+CLAUDE_ARGV = [
+    "-p",
+    "--output-format",
+    "json",
+    "--no-session-persistence",
+    "--tools",
+    "",
+    "--strict-mcp-config",
+    "--safe-mode",
+    "--disable-slash-commands",
+    "--settings",
+    json.dumps({"permissions": {"deny": ["Read"]}}),
+]
+CODEX_SETTINGS = [
+    "project_doc_max_bytes=0",
+    'approval_policy="never"',
+    'web_search="disabled"',
+    "agents.enabled=false",
+    "skills.include_instructions=false",
+    "skills.bundled.enabled=false",
+    "features.shell_tool=false",
+    "features.unified_exec=false",
+    "features.code_mode_host=false",
+    "features.view_image=false",
+    "features.image_generation=false",
+    "features.apps=false",
+    "features.plugins=false",
+    "features.hooks=false",
+    "features.goals=false",
+    "features.sleep_tool=false",
+    "features.browser_use=false",
+    "features.computer_use=false",
+    "features.tool_suggest=false",
+    "features.multi_agent=false",
+    "features.skill_mcp_dependency_install=false",
+]
+CODEX_ARGV = [
+    "exec",
+    "--skip-git-repo-check",
+    "--sandbox",
+    "read-only",
+    "--color",
+    "never",
+    "--ignore-user-config",
+    "--ignore-rules",
+    "--ephemeral",
+    "--json",
+    *(part for setting in CODEX_SETTINGS for part in ("--config", setting)),
+    "--output-last-message",
+]
+AGY_DENY_RULES = [
+    "command(*)",
+    "read_file(*)",
+    "write_file(*)",
+    "read_url(*)",
+    "download_url(*)",
+    "execute_url(*)",
+    "mcp(*)",
+]
 AGY_ARGV = [
     "--print=",
     "--input-format",
@@ -88,7 +164,11 @@ AGY_ARGV = [
     "--output-format",
     "stream-json",
     "--sandbox",
+    "--disable-slash-commands",
+    "--settings",
+    json.dumps({"permissions": {"deny": AGY_DENY_RULES}}),
 ]
+AGY_HOOKS_FILE = Path(".agents") / "hooks.json"
 
 
 class RecordingRunner:
@@ -100,13 +180,18 @@ class RecordingRunner:
         result: CommandResult | None = None,
         reply_file_text: str | None = None,
         raises: BaseException | None = None,
+        version: str = "1.6.2\n",
     ) -> None:
-        self.result = result if result is not None else CommandResult(0, "", "")
+        self.version = version
+        self.version_calls = 0
+        self.result = result if result is not None else CommandResult(0, codex_output(), "")
         self.reply_file_text = reply_file_text
         self.raises = raises
         self.calls: list[dict[str, object]] = []
         self.system_prompt_text: str | None = None
         self.system_prompt_mode: int | None = None
+        self.hooks_text: str | None = None
+        self.hooks_modes: tuple[int, int] | None = None
 
     def __call__(
         self,
@@ -119,6 +204,9 @@ class RecordingRunner:
         cancel: threading.Event | None = None,
     ) -> CommandResult:
         self.cancel = cancel
+        if list(argv[1:]) == ["--version"]:
+            self.version_calls += 1
+            return CommandResult(0, self.version, "")
         self.calls.append(
             {
                 "argv": list(argv),
@@ -133,6 +221,13 @@ class RecordingRunner:
             system_file = Path(argv[list(argv).index("--system-prompt-file") + 1])
             self.system_prompt_text = system_file.read_text(encoding="utf-8")
             self.system_prompt_mode = stat.S_IMODE(system_file.stat().st_mode)
+        hooks_file = cwd / AGY_HOOKS_FILE
+        if hooks_file.exists():
+            self.hooks_text = hooks_file.read_text(encoding="utf-8")
+            self.hooks_modes = (
+                stat.S_IMODE(hooks_file.parent.stat().st_mode),
+                stat.S_IMODE(hooks_file.stat().st_mode),
+            )
         if self.reply_file_text is not None and "--output-last-message" in argv:
             reply_file = Path(argv[list(argv).index("--output-last-message") + 1])
             reply_file.write_text(self.reply_file_text, encoding="utf-8")
@@ -293,18 +388,7 @@ def test_claude_invocation(monkeypatch: pytest.MonkeyPatch) -> None:
     call = runner.call
     argv = call["argv"]
     assert isinstance(argv, list)
-    assert argv[:9] == [
-        "/fake/bin/claude",
-        "-p",
-        "--output-format",
-        "json",
-        "--no-session-persistence",
-        "--tools",
-        "",
-        "--strict-mcp-config",
-        "--safe-mode",
-    ]
-    assert "--model" not in argv
+    assert argv[:-1] == ["/fake/bin/claude", *CLAUDE_ARGV, "--system-prompt-file"]
     assert "gpt-4o" not in argv
     assert call["stdin_text"] == "Say hi"
     assert call["timeout"] == 12.5
@@ -332,6 +416,26 @@ def test_claude_model_override_is_forwarded() -> None:
     assert argv[-2:] == ["--model", "sonnet"]
 
 
+def test_claude_does_not_read_files_named_in_the_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CLAUDE_CODE_DISABLE_ATTACHMENTS", "0")
+    runner = RecordingRunner(result=CommandResult(0, CLAUDE_OK, ""))
+    make_headless(Backend.CLAUDE, runner=runner, which=found)(make_request(user("@/etc/hosts")))
+    env = runner.call["env"]
+    assert isinstance(env, dict)
+    assert env["CLAUDE_CODE_DISABLE_ATTACHMENTS"] == "1"
+    assert runner.call["stdin_text"] == "@/etc/hosts"
+
+
+@pytest.mark.parametrize("backend", [Backend.CODEX, Backend.AGY])
+def test_other_backends_get_no_extra_environment(
+    backend: Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CLAUDE_CODE_DISABLE_ATTACHMENTS", raising=False)
+    runner = RecordingRunner(result=CommandResult(0, ok_output(backend), ""), reply_file_text="ok")
+    make_headless(backend, runner=runner, which=found)(make_request())
+    assert "CLAUDE_CODE_DISABLE_ATTACHMENTS" not in runner.call["env"]  # type: ignore[operator]
+
+
 def test_codex_invocation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "x")
     runner = RecordingRunner(reply_file_text=" codex says hi\n")
@@ -343,19 +447,8 @@ def test_codex_invocation(monkeypatch: pytest.MonkeyPatch) -> None:
     call = runner.call
     argv = call["argv"]
     assert isinstance(argv, list)
-    assert argv[:2] == ["/fake/bin/codex", "exec"]
-    assert argv[2:10] == [
-        "--skip-git-repo-check",
-        "--sandbox",
-        "read-only",
-        "--color",
-        "never",
-        "--config",
-        "project_doc_max_bytes=0",
-        "--output-last-message",
-    ]
+    assert argv[:-2] == ["/fake/bin/codex", *CODEX_ARGV]
     assert argv[-1] == "-"
-    assert "--model" not in argv
     stdin_text = call["stdin_text"]
     assert isinstance(stdin_text, str)
     assert "Be brief." in stdin_text
@@ -387,6 +480,181 @@ def test_agy_invocation() -> None:
     assert prompt.endswith("Say hi")
 
 
+@pytest.mark.parametrize("version", ["1.5.27\n", "agy version 1.5.28 (abc)\n", "2.0.0"])
+def test_agy_with_a_new_enough_version_is_asked_once(version: str) -> None:
+    runner = RecordingRunner(result=CommandResult(0, agy_output("ok"), ""), version=version)
+    responder = make_headless(Backend.AGY, runner=runner, which=found)
+    assert [responder(make_request()), responder(make_request())] == ["ok", "ok"]
+    assert runner.version_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("version", "message"),
+    [
+        ("1.5.26\n", r"agy CLI 1\.5\.26 is too old .* 1\.5\.27 or later"),
+        ("0.9.99", "too old"),
+        ("Update available: 1.6.3\n1.5.26\n", "too old"),
+        ("go1.24.3 agy 1.5.26", "too old"),
+        ("1.6", "did not report a version"),
+        ("", "did not report a version"),
+    ],
+)
+def test_agy_with_an_old_or_unknown_version_never_sees_the_prompt(
+    version: str, message: str
+) -> None:
+    runner = RecordingRunner(result=CommandResult(0, agy_output("ok"), ""), version=version)
+    responder = make_headless(Backend.AGY, runner=runner, which=found)
+    for _ in range(2):
+        with pytest.raises(RelayError, match=message):
+            responder(make_request())
+    assert runner.calls == []
+    assert runner.version_calls == 2
+
+
+@pytest.mark.parametrize("backend", [Backend.CLAUDE, Backend.CODEX])
+def test_other_backends_are_not_asked_for_a_version(backend: Backend) -> None:
+    runner = RecordingRunner(result=CommandResult(0, ok_output(backend), ""), reply_file_text="ok")
+    make_headless(backend, runner=runner, which=found)(make_request())
+    assert runner.version_calls == 0
+
+
+def test_agy_version_is_checked_again_for_another_executable() -> None:
+    paths = iter(["/a/agy", "/a/agy", "/b/agy"])
+    runner = RecordingRunner(result=CommandResult(0, agy_output("ok"), ""))
+    responder = make_headless(Backend.AGY, runner=runner, which=lambda _: next(paths))
+    for _ in range(3):
+        responder(make_request())
+    assert runner.version_calls == 2
+
+
+@pytest.mark.parametrize(
+    "item", ["command_execution", "file_change", "mcp_tool_call", "web_search", "something_new"]
+)
+def test_codex_reply_is_dropped_when_a_tool_ran(item: str) -> None:
+    runner = RecordingRunner(
+        result=CommandResult(0, codex_output(item), ""), reply_file_text="secret file content"
+    )
+    with pytest.raises(RelayError, match=f"called a tool: {item}") as info:
+        make_headless(Backend.CODEX, runner=runner, which=found)(make_request())
+    assert "secret" not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    ("line", "message"),
+    [
+        ('{"item": {"type": "command_execution", "command": "a\u2028b"}}', "called a tool"),
+        ('{"item": ' + "[" * 200_000 + "]" * 200_000 + "}", "nested too deeply"),
+    ],
+    ids=["unicode-line-separator", "deep-nesting"],
+)
+def test_a_tool_event_cannot_hide_in_an_odd_line(line: str, message: str) -> None:
+    result = CommandResult(0, line + "\n" + codex_output(), "")
+    runner = RecordingRunner(result=result, reply_file_text="ok")
+    with pytest.raises(RelayError, match=message):
+        make_headless(Backend.CODEX, runner=runner, which=found)(make_request())
+
+
+def test_codex_reply_is_kept_when_no_tool_was_called() -> None:
+    stdout = codex_output("error", "reasoning", "todo_list")
+    runner = RecordingRunner(result=CommandResult(0, stdout, ""), reply_file_text="ok")
+    assert make_headless(Backend.CODEX, runner=runner, which=found)(make_request()) == "ok"
+
+
+@pytest.mark.parametrize(
+    ("tool", "dropped"),
+    [("send_message_to_user_async", False), ("message_user", False), ("exec", True), (None, True)],
+)
+def test_codex_tool_call_items_are_judged_by_name(tool: str | None, dropped: bool) -> None:
+    item: dict[str, JSONValue] = {"id": "i", "type": "tool_call"}
+    if tool is not None:
+        item["tool"] = tool
+    stdout = json.dumps({"type": "item.completed", "item": item}) + "\n" + codex_output()
+    runner = RecordingRunner(result=CommandResult(0, stdout, ""), reply_file_text="ok")
+    responder = make_headless(Backend.CODEX, runner=runner, which=found)
+    if dropped:
+        with pytest.raises(RelayError, match=f"called a tool: {tool}"):
+            responder(make_request())
+    else:
+        assert responder(make_request()) == "ok"
+
+
+@pytest.mark.parametrize("stdout", ["", "plain text\n", "[1]\n", '{"type": "turn.started"}\n'])
+def test_codex_reply_without_a_final_event_is_refused(stdout: str) -> None:
+    runner = RecordingRunner(result=CommandResult(0, stdout, ""), reply_file_text="ok")
+    with pytest.raises(RelayError, match=r"no turn\.completed event"):
+        make_headless(Backend.CODEX, runner=runner, which=found)(make_request())
+
+
+HOOK_DENIAL = "tool call denied by pre-tool hook: llm-loopback runs agy without tools"
+RULE_DENIAL = 'permission check failed for read_file "/x": Matches user-configured deny rule.'
+
+
+@pytest.mark.parametrize(
+    ("updates", "dropped"),
+    [
+        ([("ACTIVE", None), ("ERROR", HOOK_DENIAL)], False),
+        ([("ACTIVE", None), ("ERROR", RULE_DENIAL)], False),
+        ([("ACTIVE", None), ("DONE", None)], True),
+        ([("ACTIVE", None)], True),
+        ([("ERROR", "file does not exist")], True),
+        ([("ERROR", f"no such file: {HOOK_DENIAL}")], True),
+        ([("ERROR", None)], True),
+    ],
+    ids=["hook", "rule", "ran", "unfinished", "ran-and-failed", "quoted-denial", "no-message"],
+)
+def test_agy_reply_is_kept_only_when_the_tool_call_was_denied(
+    updates: list[tuple[str, str | None]], dropped: bool
+) -> None:
+    lines = []
+    for state, message in updates:
+        info: dict[str, JSONValue] = {"name": "read_file"}
+        if message is not None:
+            info["error"] = {"type": "TOOL_ERROR", "message": message}
+        step: dict[str, JSONValue] = {
+            "step_index": 2,
+            "step_type": "tool",
+            "state": state,
+            "tool_name": "read_file",
+            "tool_info": info,
+        }
+        lines.append(json.dumps({"event": "step_update", "step_update": step}) + "\n")
+    result = CommandResult(0, "".join(lines) + agy_output("ok"), "")
+    responder = make_headless(Backend.AGY, runner=RecordingRunner(result=result), which=found)
+    if dropped:
+        with pytest.raises(RelayError, match="called a tool: read_file"):
+            responder(make_request())
+    else:
+        assert responder(make_request()) == "ok"
+
+
+@pytest.mark.parametrize(
+    ("ran", "denied"),
+    [
+        ({"step_index": 2, "state": "DONE"}, {"step_index": 4}),
+        ({"step_index": 2, "state": "DONE"}, {"step_index": 2}),
+        (
+            {"step_index": 2, "state": "ACTIVE", "conversation_id": "a"},
+            {"step_index": 2, "conversation_id": "b"},
+        ),
+    ],
+    ids=["other-step", "same-step", "other-conversation"],
+)
+def test_one_denied_agy_call_does_not_excuse_another(
+    ran: dict[str, JSONValue], denied: dict[str, JSONValue]
+) -> None:
+    steps: list[dict[str, JSONValue]] = [
+        {"tool_name": "read_file", **ran},
+        {"state": "ERROR", "tool_info": {"error": {"message": HOOK_DENIAL}}, **denied},
+    ]
+    stdout = "".join(
+        json.dumps({"event": "step_update", "step_update": {"step_type": "tool", **step}}) + "\n"
+        for step in steps
+    )
+    runner = RecordingRunner(result=CommandResult(0, stdout + agy_output("ok"), ""))
+    with pytest.raises(RelayError, match="called a tool: read_file"):
+        make_headless(Backend.AGY, runner=runner, which=found)(make_request())
+
+
 def test_agy_model_is_added_to_argv() -> None:
     runner = RecordingRunner(result=CommandResult(0, agy_output("ok"), ""))
     make_headless(Backend.AGY, runner=runner, which=found, model="m-1")(make_request())
@@ -413,6 +681,116 @@ def test_agy_prompt_goes_to_stdin_unchanged(prompt: str) -> None:
 
     assert runner.call["argv"] == ["/fake/bin/agy", *AGY_ARGV]
     assert agy_prompt(runner.call["stdin_text"]) == prompt
+
+
+def agy_hook_command(hooks_text: str | None) -> str:
+    """Return the one command of the deny-all PreToolUse hook in `hooks_text`."""
+    assert hooks_text is not None
+    hooks = json.loads(hooks_text)
+    [spec] = hooks.values()
+    assert set(spec) == {"PreToolUse"}
+    [group] = spec["PreToolUse"]
+    assert group["matcher"] == "*"
+    [handler] = group["hooks"]
+    assert handler["type"] == "command"
+    command = handler["command"]
+    assert isinstance(command, str)
+    return command
+
+
+def test_agy_denies_every_permission_rule_kind() -> None:
+    runner = RecordingRunner(result=CommandResult(0, agy_output("ok"), ""))
+    make_headless(Backend.AGY, runner=runner, which=found)(make_request())
+    argv = runner.call["argv"]
+    assert isinstance(argv, list)
+    settings = json.loads(argv[argv.index("--settings") + 1])
+    assert settings == {"permissions": {"deny": AGY_DENY_RULES}}
+    assert "*" not in settings["permissions"]["deny"]
+
+
+def test_agy_runs_with_a_private_hook_that_denies_every_tool() -> None:
+    runner = RecordingRunner(result=CommandResult(0, agy_output("ok"), ""))
+    make_headless(Backend.AGY, runner=runner, which=found)(make_request())
+    assert runner.call["cwd_entries"] == [".agents"]
+    agy_hook_command(runner.hooks_text)
+    if sys.platform != "win32":
+        assert runner.hooks_modes == (0o700, 0o600)
+    cwd = runner.call["cwd"]
+    assert isinstance(cwd, Path)
+    assert not cwd.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="agy runs hooks with sh on POSIX only")
+def test_agy_hook_command_prints_a_deny_decision() -> None:
+    runner = RecordingRunner(result=CommandResult(0, agy_output("ok"), ""))
+    make_headless(Backend.AGY, runner=runner, which=found)(make_request())
+    command = agy_hook_command(runner.hooks_text)
+    completed = subprocess.run(  # noqa: S603 - the hook command is a module constant
+        ["/bin/sh", "-c", command],
+        input='{"toolCall": {"name": "run_command"}}',
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    decision = json.loads(completed.stdout)
+    assert decision["decision"] == "deny"
+    assert set(decision) == {"decision", "reason"}
+
+
+def test_agy_hook_command_on_windows_uses_echo_without_cmd_metacharacters() -> None:
+    command = agy_hook_command(headless._agy_hooks_json("win32"))
+    assert command.startswith("echo {")
+    decision = json.loads(command.removeprefix("echo "))
+    assert decision["decision"] == "deny"
+    assert not set(command) & set("&|<>^%!")
+
+
+@pytest.mark.parametrize("backend", [Backend.CLAUDE, Backend.CODEX])
+def test_other_backends_get_no_workspace_files(backend: Backend) -> None:
+    runner = RecordingRunner(result=CommandResult(0, ok_output(backend), ""), reply_file_text="ok")
+    make_headless(backend, runner=runner, which=found)(make_request())
+    assert runner.call["cwd_entries"] == []
+    assert runner.hooks_text is None
+
+
+def stdin_prompt(backend: Backend, stdin_text: object) -> str:
+    if backend is Backend.AGY:
+        return agy_prompt(stdin_text)
+    assert isinstance(stdin_text, str)
+    return stdin_text
+
+
+@pytest.mark.parametrize("backend", sorted(HEADLESS_BACKENDS))
+def test_a_prompt_that_starts_with_a_slash_gets_a_leading_newline(backend: Backend) -> None:
+    runner = RecordingRunner(result=CommandResult(0, ok_output(backend), ""), reply_file_text="ok")
+    make_headless(backend, runner=runner, which=found)(make_request(user("/help me")))
+    assert stdin_prompt(backend, runner.call["stdin_text"]) == "\n/help me"
+
+
+@pytest.mark.parametrize("prompt", ["What does /help do?", " /help", "\n/help", "a/b"])
+def test_a_slash_after_the_first_character_is_left_alone(prompt: str) -> None:
+    runner = RecordingRunner(result=CommandResult(0, CLAUDE_OK, ""))
+    make_headless(Backend.CLAUDE, runner=runner, which=found)(make_request(user(prompt)))
+    assert runner.call["stdin_text"] == prompt
+
+
+@pytest.mark.parametrize("relative", ["../escape.json", "/abs/escape.json", "a/../../x"])
+def test_workspace_files_must_stay_inside_the_directory(tmp_path: Path, relative: str) -> None:
+    with pytest.raises(ValueError, match="must stay inside"):
+        headless._write_workspace_files(tmp_path, ((relative, "{}"),))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_failing_to_prepare_the_run_becomes_relay_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(work_dir: Path, files: object) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(headless, "_write_workspace_files", refuse)
+    runner = RecordingRunner(result=CommandResult(0, agy_output("ok"), ""))
+    with pytest.raises(RelayError, match="could not prepare the agy CLI run: Permission denied"):
+        make_headless(Backend.AGY, runner=runner, which=found)(make_request())
+    assert runner.calls == []
 
 
 def test_every_call_gets_a_fresh_empty_working_directory_that_is_removed() -> None:
@@ -626,6 +1004,9 @@ FAKE_CLI = """\
 import json, os, sys
 from pathlib import Path
 
+if sys.argv[1:] == ["--version"]:
+    print("1.6.2")
+    sys.exit(0)
 name = Path(sys.argv[0]).name
 record_path = os.environ["FAKE_CLI_RECORD"]
 argv = sys.argv[1:]
@@ -657,6 +1038,7 @@ if name == "claude":
     print(json.dumps({{"type": "result", "is_error": False, "result": "claude says hi"}}))
 elif name == "codex":
     Path(argv[argv.index("--output-last-message") + 1]).write_text("codex says hi\\n")
+    print(json.dumps({{"type": "turn.completed"}}))
 else:
     result = {{"status": "SUCCESS", "response": "agy says hi"}}
     print(json.dumps({{"event": "init"}}))
@@ -724,27 +1106,18 @@ def test_real_runner_with_fake_cli(backend: Backend, fake_clis: Path, tmp_path: 
     assert record["env"]["CLAUDECODE"] is None
     assert record["env"]["KEEP_ME"] == "kept"
     cwd = Path(record["cwd"])
-    assert record["cwd_entries"] == []
+    assert record["cwd_entries"] == ([".agents"] if backend is Backend.AGY else [])
     assert not cwd.exists()
     assert cwd.resolve() != Path.cwd().resolve()
     argv = record["argv"]
     if backend is Backend.CLAUDE:
-        assert argv[:8] == [
-            "-p",
-            "--output-format",
-            "json",
-            "--no-session-persistence",
-            "--tools",
-            "",
-            "--strict-mcp-config",
-            "--safe-mode",
-        ]
+        assert argv[: len(CLAUDE_ARGV)] == CLAUDE_ARGV
         assert record["stdin"] == "Say hi"
         assert record["system_text"] == "Be brief."
         if sys.platform != "win32":
             assert record["system_mode"] == 0o600
     elif backend is Backend.CODEX:
-        assert argv[0] == "exec"
+        assert argv[: len(CODEX_ARGV)] == CODEX_ARGV
         assert argv[-1] == "-"
         assert "Be brief." in record["stdin"]
         assert record["stdin"].endswith("Say hi")
@@ -824,8 +1197,7 @@ def test_real_runner_reports_a_missing_binary_as_relay_error(tmp_path: Path) -> 
 
 @pytest.mark.parametrize("backend", sorted(HEADLESS_BACKENDS))
 def test_lone_surrogates_are_replaced_not_fatal(backend: Backend) -> None:
-    stdout = agy_output("ok") if backend is Backend.AGY else '{"result": "ok"}'
-    runner = RecordingRunner(result=CommandResult(0, stdout, ""), reply_file_text="ok")
+    runner = RecordingRunner(result=CommandResult(0, ok_output(backend), ""), reply_file_text="ok")
     request = make_request(Message(Role.SYSTEM, "sys\ud800"), user("a\ud800b"))
     assert make_headless(backend, runner=runner, which=found)(request) == "ok"
     call = runner.call

@@ -33,6 +33,9 @@ FAKE_CLI = f"""#!{sys.executable}
 import json, sys
 from pathlib import Path
 
+if sys.argv[1:] == ["--version"]:
+    print("1.6.2")
+    sys.exit(0)
 found = []
 for directory in (Path.cwd(), *Path.cwd().parents):
     for name in ("CLAUDE.md", "AGENTS.md"):
@@ -42,6 +45,7 @@ reply = " ".join(found) or "clean"
 argv = sys.argv[1:]
 if "--output-last-message" in argv:
     Path(argv[argv.index("--output-last-message") + 1]).write_text(reply)
+    print(json.dumps({{"type": "turn.completed"}}))
 elif "--input-format" in argv:
     result = {{"status": "SUCCESS", "response": reply}}
     print(json.dumps({{"event": "result", "result": result}}))
@@ -195,7 +199,7 @@ def test_claude_runs_in_safe_mode_and_codex_loads_no_project_docs(root: Path) ->
         f"Path({str(record)!r}).write_text(json.dumps(sys.argv[1:]))\n"
         "if '--output-last-message' in sys.argv:\n"
         "    Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text('ok')\n"
-        "print(json.dumps({'result': 'ok'}))\n"
+        "print(json.dumps({'result': 'ok', 'type': 'turn.completed'}))\n"
     )
     cli.chmod(0o700)
     request = LLMRequest(

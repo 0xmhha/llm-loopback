@@ -29,3 +29,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Headless CLIs no longer run below a directory that other users can write,
   such as a shared `/tmp`, and `claude` and `codex` skip instruction files.
+- The `agy` backend no longer lets request text run commands, read or write files or use
+  other tools: it runs with deny rules and a deny-all hook, drops the reply if a tool call
+  was not denied, and needs agy 1.5.27 or later.
+- The `claude` backend no longer reads local files that request text names with `@path`.
+- The `codex` backend runs with its shell, code execution and connectors turned off, drops the
+  reply if codex reports a tool call that may have run, ignores the user's `config.toml` and
+  its MCP servers, saves no session file, and no longer gets `CODEX_API_KEY`.
+- `claude` and `agy` no longer expand slash commands or skills from request text, and a
+  prompt that starts with `/` is sent to the model instead of being answered by the CLI.

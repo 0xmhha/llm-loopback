@@ -41,7 +41,7 @@ flowchart LR
     K -- "SDK call to 127.0.0.1" --> EP["llm-loopback<br/>local endpoint"]
     EP --> R{"Route by provider"}
     R -- "session" --> S["Your agent CLI conversation<br/>(MCP tools)"]
-    R -- "headless" --> H["One-shot CLI<br/>claude -p / codex exec / agy -p"]
+    R -- "headless" --> H["One-shot CLI<br/>claude -p / codex exec / agy --print"]
     S -- "answer" --> EP
     H -- "answer" --> EP
     EP -- "SDK-shaped response" --> K
@@ -65,10 +65,11 @@ flowchart LR
 | ----------- | ------------------------ | ------------ |
 | Claude Code | `claude mcp add`         | `claude -p`  |
 | Codex CLI   | `~/.codex/config.toml`   | `codex exec` |
-| Antigravity | `agy mcp add`            | `agy -p`     |
+| Antigravity | `agy mcp add`            | `agy --print` |
 
-Codex CLI headless mode follows Codex's documented flags but has not been tested against a
-real install yet.
+Codex CLI headless mode has been tested with codex-cli 0.175.0 and 0.180.0 against a fake
+local API, not yet with a signed-in account. It ignores your `~/.codex/config.toml`, so a model set
+there does not apply.
 
 ## Requirements
 
@@ -220,9 +221,23 @@ usage is estimated.
 - Prompts leave your machine only through the agent CLI you choose, under that CLI's own
   sign-in and terms.
 - Headless CLIs run without a shell, in an empty temporary directory, and without provider
-  credentials in their environment. Claude Code runs with its tools disabled, Codex in a
-  read-only sandbox and Antigravity with `--sandbox`.
-- llm-loopback writes nothing to disk except the notebook you ask for with `--output`.
+  credentials in their environment. Request text is treated as untrusted:
+  - Claude Code runs with its tools, slash commands and skills disabled, and does not read
+    files that a prompt names with `@path`.
+  - Antigravity (1.5.27 or later) runs with slash commands and skills disabled, deny rules
+    for commands, file access, URLs and MCP tools, and a hook that refuses the other
+    tools. It still saves each call in its own conversation store.
+  - Codex runs in a read-only sandbox with its shell, code execution, web search and
+    connectors turned off, without the MCP servers in your `config.toml`, and saves no
+    session file. A prompt that names one of your skills as `$skill` still adds that skill's
+    text to the request.
+  - As a second check, the reply is dropped and the notebook gets an error if Antigravity
+    or Codex reports a tool call that may have run. With Codex this can also happen when the
+    call was refused. The check cannot undo what a tool did.
+  - A prompt that starts with `/` reaches the model as text, not as a CLI command.
+- llm-loopback keeps nothing on disk except the notebook you ask for with `--output`. While
+  it runs, private temporary files hold the kernel's connection details and, for some CLIs,
+  the system prompt or the reply; they are removed afterwards.
 - In session mode, request content is presented to the agent as untrusted data. A
   notebook can still try to steer the agent, so run only notebooks you trust.
 
